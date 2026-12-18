@@ -43,6 +43,11 @@ export interface ApiKeyCreateRequest {
   expiresAt?: string
 }
 
+export interface ApiKeyUpdate {
+  name?: string
+  scopes?: string[]
+}
+
 /** Persistent storage contract for API keys. */
 export interface ApiKeyStore {
   create(userId: string, data: {
@@ -61,6 +66,15 @@ export interface ApiKeyStore {
   findByHash(keyHash: string): Promise<ApiKey | null>
 
   delete(userId: string, keyId: string): Promise<boolean>
+
+  /** Rename a key or replace its scopes. Returns the updated key, or null when the owner has no such key. */
+  update?(userId: string, keyId: string, changes: ApiKeyUpdate): Promise<Omit<ApiKey, 'keyHash'> | null>
+
+  /**
+   * End a key now and keep its row as the audit record. Returns false when the owner has no such key.
+   * An already-ended key keeps its earlier expiry.
+   */
+  expire?(userId: string, keyId: string, at?: Date): Promise<boolean>
 
   recordUsage(keyId: string, costCents: number, requestId?: string): Promise<void>
 
@@ -146,6 +160,15 @@ export class ApiKeyRequestClaimUnavailableError extends Error {
 
 // --- Key generation ---
 
+export interface MintedApiKey {
+  /** The secret. Show it once; store only `hash`. */
+  raw: string
+  /** SHA-256 hex of `raw`, the value stores look keys up by. */
+  hash: string
+  /** The prefix plus the first 8 hex characters, safe to display. */
+  prefix: string
+}
+
 function generateRawKey(prefix: string): string {
   const bytes = new Uint8Array(16)
   crypto.getRandomValues(bytes)
@@ -153,10 +176,20 @@ function generateRawKey(prefix: string): string {
   return `${prefix}${hex}`
 }
 
-async function hashKey(raw: string): Promise<string> {
+/** SHA-256 hex of a raw key, as `findByHash` expects. */
+export async function hashApiKey(raw: string): Promise<string> {
   const encoded = new TextEncoder().encode(raw)
   const digest = await crypto.subtle.digest('SHA-256', encoded)
   return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('')
+}
+
+/**
+ * Mint a key outside the CRUD routes, for flows that issue a key before it is stored
+ * (a pairing flow stores `hash` and returns `raw` to the agent once).
+ */
+export async function mintApiKey(prefix = 'ak_'): Promise<MintedApiKey> {
+  const raw = generateRawKey(prefix)
+  return { raw, hash: await hashApiKey(raw), prefix: raw.slice(0, prefix.length + 8) }
 }
 
 // --- Verification ---
@@ -170,7 +203,7 @@ export async function verifyApiKeyFromStore(
   if (!authHeader.startsWith(bearerPrefix)) return null
 
   const rawKey = authHeader.slice(7) // strip "Bearer "
-  const keyHash = await hashKey(rawKey)
+  const keyHash = await hashApiKey(rawKey)
   const key = await store.findByHash(keyHash)
   if (!key) return null
 
@@ -311,9 +344,7 @@ export function createApiKeyRoutes(config: ApiKeyRoutesConfig) {
       }
     }
 
-    const rawKey = generateRawKey(prefix)
-    const keyHash = await hashKey(rawKey)
-    const keyPrefix = rawKey.slice(0, prefix.length + 8)
+    const { raw: rawKey, hash: keyHash, prefix: keyPrefix } = await mintApiKey(prefix)
 
     if (scopes.some(scope => expiryScopes.has(scope)) && (!expiresAt || Math.floor(expiresAt.getTime() / 1000) * 1000 <= Date.now())) {
       return c.json({ error: 'These scopes require a future expiresAt', code: 'api_key.expiry_required' }, 400)
