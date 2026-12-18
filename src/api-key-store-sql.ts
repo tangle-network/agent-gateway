@@ -1,4 +1,4 @@
-import type { ApiKey, ApiKeyStore } from './api-keys'
+import type { ApiKey, ApiKeyStore, ApiKeyUpdate } from './api-keys'
 import { ApiKeyReservationsSql } from './api-key-reservations-sql'
 import type { SqlAdapter } from './a2a/task-store-sql'
 import { requireSqlIdentifier } from './sql'
@@ -230,9 +230,7 @@ export class SqlApiKeyStore implements ApiKeyStore {
         k.spent_cents + COALESCE((
           SELECT SUM(u.cost_cents) FROM ${this.usageTable} AS u WHERE u.key_id = k.id
         ), 0) AS spent_cents,
-        COALESCE((
-          SELECT MAX(u.created_at) FROM ${this.usageTable} AS u WHERE u.key_id = k.id
-        ), k.last_used_at) AS last_used_at,
+        ${this.lastUsedAt('k')} AS last_used_at,
         k.expires_at, k.created_at
        FROM ${this.table} AS k
        WHERE k.user_id = ?
@@ -249,9 +247,7 @@ export class SqlApiKeyStore implements ApiKeyStore {
         k.spent_cents + COALESCE((
           SELECT SUM(u.cost_cents) FROM ${this.usageTable} AS u WHERE u.key_id = k.id
         ), 0) AS spent_cents,
-        COALESCE((
-          SELECT MAX(u.created_at) FROM ${this.usageTable} AS u WHERE u.key_id = k.id
-        ), k.last_used_at) AS last_used_at,
+        ${this.lastUsedAt('k')} AS last_used_at,
         k.expires_at, k.created_at
        FROM ${this.table} AS k
        WHERE k.key_hash = ?
@@ -259,6 +255,72 @@ export class SqlApiKeyStore implements ApiKeyStore {
       [keyHash],
     )
     return rows[0] ? rowToApiKey(rows[0]) : null
+  }
+
+  /**
+   * Last use: the newest request claim (every admitted call writes one; pruning keeps today
+   * and yesterday), then the newest settled usage, then the stored column.
+   */
+  private lastUsedAt(alias: string): string {
+    return `COALESCE((
+          SELECT MAX(r.created_at) FROM ${this.requestTable} AS r WHERE r.key_id = ${alias}.id
+        ), (
+          SELECT MAX(u.created_at) FROM ${this.usageTable} AS u WHERE u.key_id = ${alias}.id
+        ), ${alias}.last_used_at)`
+  }
+
+  async get(userId: string, keyId: string): Promise<Omit<ApiKey, 'keyHash'> | null> {
+    const rows = await this.db.query<PublicApiKeyRow>(
+      `SELECT k.id, k.user_id, k.name, k.key_prefix, k.scopes, k.rate_limit, k.daily_limit,
+        k.spending_limit_cents,
+        k.spent_cents + COALESCE((
+          SELECT SUM(u.cost_cents) FROM ${this.usageTable} AS u WHERE u.key_id = k.id
+        ), 0) AS spent_cents,
+        ${this.lastUsedAt('k')} AS last_used_at,
+        k.expires_at, k.created_at
+       FROM ${this.table} AS k
+       WHERE k.id = ? AND k.user_id = ?`,
+      [keyId, userId],
+    )
+    return rows[0] ? publicRowToApiKey(rows[0]) : null
+  }
+
+  async update(userId: string, keyId: string, changes: ApiKeyUpdate): Promise<Omit<ApiKey, 'keyHash'> | null> {
+    const sets: string[] = []
+    const params: unknown[] = []
+    if (changes.name !== undefined) {
+      const name = changes.name.trim()
+      if (!name) throw new TypeError('API key name must not be empty')
+      sets.push('name = ?')
+      params.push(name)
+    }
+    if (changes.scopes !== undefined) {
+      if (!Array.isArray(changes.scopes) || !changes.scopes.every(scope => typeof scope === 'string' && scope)) {
+        throw new TypeError('API key scopes must be a string array')
+      }
+      sets.push('scopes = ?')
+      params.push(JSON.stringify([...new Set(changes.scopes)]))
+    }
+    if (sets.length) {
+      await this.db.exec(
+        `UPDATE ${this.table} SET ${sets.join(', ')} WHERE id = ? AND user_id = ?`,
+        [...params, keyId, userId],
+      )
+    }
+    return this.get(userId, keyId)
+  }
+
+  async expire(userId: string, keyId: string, at = new Date()): Promise<boolean> {
+    const endedAt = toSqlTimestamp(at) - 1
+    await this.db.exec(
+      `UPDATE ${this.table} SET expires_at = ?
+       WHERE id = ? AND user_id = ? AND (expires_at IS NULL OR expires_at > ?)`,
+      [endedAt, keyId, userId, endedAt],
+    )
+    const rows = await this.db.query<{ id: string }>(
+      `SELECT id FROM ${this.table} WHERE id = ? AND user_id = ?`, [keyId, userId],
+    )
+    return rows.length === 1
   }
 
   async delete(userId: string, keyId: string): Promise<boolean> {

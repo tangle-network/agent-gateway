@@ -73,12 +73,16 @@ export {
   createApiKeyRequestClaim,
   createApiKeyUsageSettlement,
   createApiKeyRoutes,
+  hashApiKey,
+  mintApiKey,
   verifyApiKeyFromStore,
   ApiKeyRequestClaimUnavailableError,
   ApiKeyRequestLimitExceededError,
   type ApiKey,
   type ApiKeyCreateRequest,
   type ApiKeyStore,
+  type ApiKeyUpdate,
+  type MintedApiKey,
   type ApiKeyRoutesConfig,
 } from './api-keys'
 export {

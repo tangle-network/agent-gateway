@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it, vi } from 'vitest'
 import { Hono } from 'hono'
-import { createApiKeyRoutes } from '../src/api-keys'
+import { createApiKeyRoutes, hashApiKey, mintApiKey, verifyApiKeyFromStore } from '../src/api-keys'
 
 import { SqlApiKeyStore, sqlApiKeyStoreSchemaStatements } from '../src/api-key-store-sql'
 import type { SqlAdapter } from '../src/a2a/task-store-sql'
@@ -360,6 +360,69 @@ describe('SqlApiKeyStore', () => {
         table: 'keys',
         usageTable: 'keys',
       })).toThrow(/table names must differ/)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('reports last use from request claims, then usage, then the stored column', async () => {
+    const db = new DatabaseSync(':memory:')
+    try {
+      const store = await createStore(db)
+      const key = await createKey(store, 'user-1', 'hash-1', null)
+      expect((await store.list('user-1'))[0].lastUsedAt).toBeNull()
+      await store.recordUsage(key.id, 0, 'usage-1')
+      const afterUsage = (await store.findByHash('hash-1'))!.lastUsedAt
+      expect(afterUsage).toBeInstanceOf(Date)
+      const claimedAt = new Date('2031-06-01T12:00:00Z')
+      await store.claimRequest(key.id, 'request-1', claimedAt)
+      expect((await store.list('user-1'))[0].lastUsedAt).toEqual(claimedAt)
+      expect((await store.findByHash('hash-1'))!.lastUsedAt).toEqual(claimedAt)
+      expect((await store.get('user-1', key.id))!.lastUsedAt).toEqual(claimedAt)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('updates only the owner\'s key and replaces its scopes', async () => {
+    const db = new DatabaseSync(':memory:')
+    try {
+      const store = await createStore(db)
+      const key = await createKey(store)
+      expect(await store.update('user-2', key.id, { name: 'Taken' })).toBeNull()
+      const updated = await store.update('user-1', key.id, { name: '  Claude Code ', scopes: ['read', 'run', 'read'] })
+      expect(updated).toMatchObject({ id: key.id, name: 'Claude Code', scopes: ['read', 'run'] })
+      expect(updated).not.toHaveProperty('keyHash')
+      expect((await store.findByHash('hash-1'))!.scopes).toEqual(['read', 'run'])
+      await expect(store.update('user-1', key.id, { name: ' ' })).rejects.toThrow(TypeError)
+      expect(await store.update('user-1', 'missing', { name: 'x' })).toBeNull()
+    } finally {
+      db.close()
+    }
+  })
+
+  it('expires a key in place so it stops verifying and keeps its row', async () => {
+    const db = new DatabaseSync(':memory:')
+    try {
+      const store = await createStore(db)
+      const minted = await mintApiKey()
+      expect(minted.raw).toMatch(/^ak_[0-9a-f]{32}$/)
+      expect(minted.hash).toBe(await hashApiKey(minted.raw))
+      expect(minted.prefix).toBe(minted.raw.slice(0, 11))
+      const key = await store.create('user-1', {
+        name: 'Agent', keyHash: minted.hash, keyPrefix: minted.prefix, scopes: ['chat'],
+        rateLimit: 60, dailyLimit: 1_000, spendingLimitCents: null, expiresAt: null,
+      })
+      expect(await verifyApiKeyFromStore(`Bearer ${minted.raw}`, store)).not.toBeNull()
+      expect(await store.expire('user-2', key.id)).toBe(false)
+      expect(await verifyApiKeyFromStore(`Bearer ${minted.raw}`, store)).not.toBeNull()
+      expect(await store.expire('user-1', key.id)).toBe(true)
+      expect(await verifyApiKeyFromStore(`Bearer ${minted.raw}`, store)).toBeNull()
+      const ended = (await store.list('user-1'))[0].expiresAt!
+      expect(ended.getTime()).toBeLessThan(Date.now())
+      // A second expiry keeps the first end time, so a later call cannot move it.
+      expect(await store.expire('user-1', key.id, new Date(Date.now() + 86_400_000))).toBe(true)
+      expect((await store.list('user-1'))[0].expiresAt).toEqual(ended)
     } finally {
       db.close()
     }
