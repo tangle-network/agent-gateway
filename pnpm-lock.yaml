@@ -323,8 +323,8 @@ packages:
   '@jridgewell/trace-mapping@0.3.31':
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
 
-  '@mongodb-js/saslprep@1.6.5':
-    resolution: {integrity: sha512-MTNAZgvIvwTvtlrO2kvvdbI2NsGwBsEvBgTOSu8QelLlqbILl5xu7HyketKDgbvfsKFVkCTbAbZrWZKEuJlJsw==}
+  '@mongodb-js/saslprep@1.6.7':
+    resolution: {integrity: sha512-yImKTTk4NWb4y8fUMg7tIQ6IZ3my4IFv3WatQzvW6wniBrMcD5kyfPzM8xo00aZsFYLFPTb3vLrTVKJEGf9B3w==}
 
   '@napi-rs/lzma-linux-x64-gnu@1.5.1':
     resolution: {integrity: sha512-oTXEIha4SsuXdTA4Iyskj0kpdx2yVXdhd75c2v3xGrHFfVMsbhTPZU/nMPL4sWKo4pBHm3aucLaqGlF696dTyQ==}
@@ -1824,8 +1824,8 @@ packages:
     engines: {node: '>=8'}
     hasBin: true
 
-  worker-f@0.1.26:
-    resolution: {integrity: sha512-U4x0Z6qFKcadZjc0HbSxzlWogppygs0U48mRNSaqdAiRBIuItvbiuZmG268SxwGcot8pkhuqNERfVrEcmmGtKg==}
+  worker-f@0.1.27:
+    resolution: {integrity: sha512-RWCEserjXwf9Kww6gILk/RSedk8CzXgJEgQplHSGfmbmD1mS/UA440a4AGs7uW9KprhL0GLJOouVigzTM80Lhw==}
     engines: {node: '>=12'}
 
   write-excel-file@4.1.1:
@@ -2037,7 +2037,7 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.2
       '@jridgewell/sourcemap-codec': 1.6.0
 
-  '@mongodb-js/saslprep@1.6.5':
+  '@mongodb-js/saslprep@1.6.7':
     dependencies:
       sparse-bitfield: 3.0.3
 
@@ -2821,7 +2821,7 @@ snapshots:
 
   mongodb@7.6.0:
     dependencies:
-      '@mongodb-js/saslprep': 1.6.5
+      '@mongodb-js/saslprep': 1.6.7
       bson: 7.4.0
       mongodb-connection-string-url: 7.0.3
 
@@ -2967,7 +2967,7 @@ snapshots:
       fflate: 0.8.4
       saxen: 11.2.0
       unzipper-esm: 0.13.3
-      worker-f: 0.1.26
+      worker-f: 0.1.27
 
   readable-stream@3.6.2:
     dependencies:
@@ -3297,7 +3297,7 @@ snapshots:
       siginfo: 2.0.0
       stackback: 0.0.2
 
-  worker-f@0.1.26: {}
+  worker-f@0.1.27: {}
 
   write-excel-file@4.1.1:
     dependencies:
