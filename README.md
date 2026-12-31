@@ -49,6 +49,26 @@ app.route('/v1/agents', createAgentGateway({
 
 Every gateway requires an explicit `authorizeConsumer` policy. Authentication or payment does not grant access to a private workspace.
 
+## Agents whose host keeps the conversation
+
+An application that already saves chats and runs each answer itself uses `createHostGateway`. It returns the saved conversation with every answer, so the application and the address show the same chat.
+
+```ts
+app.route('/v1', createHostGateway({
+  resolveAgent: (slug, key) => agentAt(slug, key),   // null is a 404, also for an agent this key may not know of
+  listAgents: (key) => agentsOf(key.ownerId),        // GET /v1/models
+  authorizeConsumer: authorizeAgentAccess,
+  openTurn: async (request) => {                     // save the message, start the answer
+    const turn = await chat.start(request.agent.id, request.turnId, request.message, request.threadId)
+    return { threadId: turn.threadId, url: turn.url, events: turn.events() }
+  },
+  recordUsage: usageStore.recordUsage,
+  verifyApiKey: (authHeader) => verifyApiKeyFromStore(authHeader, apiKeyStore),
+}))
+```
+
+`openTurn` also gets the earlier messages a client sent again, its system text and its `store` flag. The host decides what they mean. `Idempotency-Key` names the turn, and `X-Tangle-Thread-Id` continues a conversation. Throw `GatewayRefusal` from any hook to answer with your own status, code and words. Text reaches the host as it was sent. The answer has no `usage` unless the host reports it, and `max_tokens` and sampling settings are passed on or ignored, never simulated.
+
 ## Authentication methods
 
 | Method | How | Who uses it |
@@ -81,7 +101,8 @@ const response = await client.chat('my-agent', messages, { apiKey: 'ak_...' })
 
 ```
 agent-gateway (this package — server middleware)
-  ├── createAgentGateway() — the request pipeline
+  ├── createAgentGateway() — the request pipeline over a sandbox
+  ├── createHostGateway() — the same over an application's own saved chats
   ├── SqlApiKeyStore — API keys + rate limits + reservations
   ├── SqlGatewayUsageStore — retry-safe usage attribution
   ├── SqlPaymentRecoveryStore — durable payment outbox
