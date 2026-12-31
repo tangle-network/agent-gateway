@@ -273,14 +273,15 @@ export async function claimPayment(
   }
 }
 
-/** Release an owned operation when execution cannot produce a valid receipt. */
+/** Release an owned operation when execution cannot produce a valid receipt. `unused` says that no work ran for this request. */
 export async function releasePayment(
   authz: AuthorizedRequest,
   config: GatewayConfig,
   reason: string,
+  unused = false,
 ): Promise<void> {
   if (authz.apiKeyReservedCents !== undefined && authz.keyInfo) {
-    await config.apiKeyReservationLifecycle!.release(authz.keyInfo.keyId, authz.requestId)
+    await config.apiKeyReservationLifecycle!.release(authz.keyInfo.keyId, authz.requestId, unused)
   }
   const ownsX402 = authz.paymentOperation &&
     authz.paymentOperationAcquired === true &&

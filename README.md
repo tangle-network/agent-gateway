@@ -67,7 +67,9 @@ app.route('/v1', createHostGateway({
 }))
 ```
 
-`openTurn` also gets the earlier messages a client sent again, its system text and its `store` flag. The host decides what they mean. `Idempotency-Key` names the turn, and `X-Tangle-Thread-Id` continues a conversation. Throw `GatewayRefusal` from any hook to answer with your own status, code and words. Text reaches the host as it was sent. The answer has no `usage` unless the host reports it, and `max_tokens` and sampling settings are passed on or ignored, never simulated.
+`openTurn` also gets the earlier messages a client sent again, its system text and its `store` flag. The host decides what they mean. `Idempotency-Key` names the turn, and `X-Tangle-Thread-Id` continues a conversation. Throw `GatewayRefusal` from any hook to answer with your own status, code and words. From `openTurn` it says that nothing ran, so the caller's payment is freed.
+
+When `openTurn` finds the turn already saved, return `replayed: true`. The first request pays for it, and the repeated one records no usage and gets its payment back. An agent that costs money must always return `true` or `false`. Text reaches the host as it was sent. The answer has no `usage` unless the host reports it, and `max_tokens` is passed on within the gateway's limits. A request that costs money always carries the limit its payment was checked for. Sampling settings are ignored, never simulated.
 
 ## Authentication methods
 

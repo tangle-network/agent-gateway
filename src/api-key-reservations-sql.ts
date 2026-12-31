@@ -49,9 +49,10 @@ export class ApiKeyReservationsSql {
     if (result.rowsAffected !== 1) throw new Error('API key reservation cannot begin execution')
   }
 
-  async release(keyId: string, requestId: string): Promise<void> {
-    // An execution handoff is uncertain even when it produced no visible output.
+  async release(keyId: string, requestId: string, unused = false): Promise<void> {
+    // An execution handoff is uncertain even when it produced no visible output, unless whoever took it says that nothing ran.
     await this.db.exec(`UPDATE ${this.table} SET state = 'released'
-      WHERE request_id = ? AND key_id = ? AND state = 'reserved'`, [requestId, keyId])
+      WHERE request_id = ? AND key_id = ? AND (state = 'reserved'${unused ? " OR state = 'executing'" : ''})
+      AND NOT EXISTS (SELECT 1 FROM ${this.usage} WHERE request_id = ?)`, [requestId, keyId, requestId])
   }
 }
