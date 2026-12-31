@@ -74,7 +74,7 @@ async function runTurn(
 /**
  * One gateway for agents whose host saves and runs every turn itself, such as a chat product. Mount it at `/v1`:
  *
- *   GET  /agents/:slug/chat/completions   the agent's public description
+ *   GET  /agents/:slug                    the agent's public description, also at its chat address
  *   POST /agents/:slug/chat/completions   one message, answered whole or as a stream
  *   GET  /models, /models/:slug           the agents a key can ask
  *   POST /chat/completions                the same, with the agent named in `model`
@@ -98,9 +98,10 @@ export function createHostGateway(input: HostGatewayConfig) {
     const authorization = request.headers.get('authorization') ?? ''
     const bearer = /^Bearer /i.test(authorization)
     if (!bearer && (optional || !keyOnly)) return null
-    const key = await config.verifyApiKey?.(authorization)
-    if (key) return key
-    if (optional) return null
+    const verified = config.verifyApiKey?.(authorization)
+    // A description is for everybody, so a key that is no good here reads what no key reads.
+    const key = optional ? await verified?.catch(() => null) : await verified
+    if (key || optional) return key ?? null
     throw new GatewayRefusal(401, bearer ? 'invalid_api_key' : 'missing_api_key', bearer
       ? 'This API key is not valid here.' : 'Send your API key as a bearer token.')
   }
@@ -244,8 +245,8 @@ export function createHostGateway(input: HostGatewayConfig) {
     if (!(error instanceof GatewayRefusal)) console.error('[agent-gateway] request failed:', error.message)
     return refusalResponse(worded(error))
   })
-  gateway.get('/agents/:slug/chat/completions', async (c) => {
-    const agent = await resolveAgent(c.req.param('slug'), await keyOf(c.req.raw, true))
+  const describe = async (c: Context) => {
+    const agent = await resolveAgent(c.req.param('slug') ?? '', await keyOf(c.req.raw, true))
     if (!agent) throw notFound()
     return c.json({
       slug: agent.slug, capabilities: ['chat.completions', 'streaming'], openai_compatible: true,
@@ -253,7 +254,9 @@ export function createHostGateway(input: HostGatewayConfig) {
       payment_methods: paymentMethods(config).map((method) => method.type === 'api_key' && !config.apiKeyPrefix ? { type: 'api_key' } : method),
       ...agent.description,
     })
-  })
+  }
+  gateway.get('/agents/:slug', describe)
+  gateway.get('/agents/:slug/chat/completions', describe)
   gateway.post('/agents/:slug/chat/completions', async (c) =>
     answer(c, c.req.param('slug'), readChat(await readJson(c.req.raw, maxBodyBytes))))
   gateway.post('/chat/completions', async (c) => {
@@ -273,7 +276,7 @@ export function createHostGateway(input: HostGatewayConfig) {
       return c.json(model(agent), { headers: answerHeaders })
     })
   }
-  for (const path of ['/agents/:slug/chat/completions', '/chat/completions', '/models', '/models/:slug']) {
+  for (const path of ['/agents/:slug', '/agents/:slug/chat/completions', '/chat/completions', '/models', '/models/:slug']) {
     gateway.all(path, () => { throw new GatewayRefusal(405, 'method_not_allowed', 'This method is not supported here.') })
   }
   return gateway

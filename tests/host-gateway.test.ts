@@ -115,6 +115,8 @@ describe('a gateway for agents whose host runs the turns', () => {
     for (const path of [hidden, none, address]) expect((await post(path, says('hello'), {}, null)).status).toBe(401)
     expect((await app.request(hidden)).status).toBe(404)
     expect(await (await app.request(address)).json()).toMatchObject({ slug: 'ada.machinist', name: 'Machinist', openai_compatible: true, payment_methods: [{ type: 'api_key' }] })
+    const foreign = await app.request('/v1/agents/ada.machinist', { headers: { Authorization: 'Bearer not-a-key' } })
+    expect([foreign.status, (await foreign.json() as any).slug]).toEqual([200, 'ada.machinist'])
 
     const denied = await post(address, says('hello'), {}, keys.other)
     expect([denied.status, (await denied.json() as any).error.code]).toEqual([403, 'not_invited'])
