@@ -7,6 +7,7 @@ import {
   beginPaymentExecution,
   claimPayment,
   markPaymentExecutionStarted,
+  releasePayment,
   releasePaymentAfterFailure,
   renewPaymentExecution,
   settleAndRecord,
@@ -46,20 +47,25 @@ function metaOf(agent: HostAgent): AgentMeta {
 /** Whether this request must end with a usage receipt, because money depends on it. */
 const owes = (authz: AuthorizedRequest) => authz.paymentMethod !== 'apikey' || authz.apiKeyReservedCents !== undefined
 
-/** One turn's events, with its payment kept, settled or released around them. */
+/** Whether a turn can cost its caller anything here. */
+const costs = (authz: AuthorizedRequest, config: GatewayConfig) =>
+  owes(authz) || authz.agent.pricePerTokenUsd > 0 || config.settlePayment !== undefined
+
+/** One turn's events, with its payment kept and settled around them. One that an earlier request pays for settles nothing. */
 async function runTurn(
   authz: AuthorizedRequest,
   config: GatewayConfig,
   turn: HostTurn,
   onText: (delta: string) => void,
 ): Promise<Finish> {
-  const lease = authz.paymentRecoveryId
+  const lease = authz.paymentRecoveryId && !turn.replayed
     ? setInterval(() => { void renewPaymentExecution(authz, config).catch(() => undefined) }, 5_000)
     : undefined
   try {
     for await (const event of turn.events) {
       if (event.type === 'text') { if (event.delta) onText(event.delta) }
       else if (event.type === 'finish') {
+        if (turn.replayed) return event
         if (event.usage) await settleAndRecord(authz.agent, authz, event.usage, config, config.observer)
         else if (owes(authz)) throw new Error('A paid turn ended without its usage.')
         return event
@@ -116,6 +122,11 @@ export function createHostGateway(input: HostGatewayConfig) {
     const authz = await authenticateAndGuard(c, slug, [{ role: 'user', content: chat.message }, ...chat.history,
       ...(chat.instructions ? [{ role: 'user' as const, content: chat.instructions }] : [])], {
       ...config,
+      // The conversation is the host's, so its own checks and its input bound read which one is meant.
+      ...(threadId ? {
+        authorizeConsumer: (meta, caller) => config.authorizeConsumer(meta, { ...caller, threadId }),
+        ...(config.inputTokenBound ? { inputTokenBound: (input) => config.inputTokenBound!({ ...input, threadId }) } : {}),
+      } satisfies Partial<GatewayConfig> : {}),
       resolveAgent: async () => metaOf(agent),
       ...(key ? { verifyApiKey: async () => key } : {}),
     }, state, chat.maxOutputTokens && Math.min(chat.maxOutputTokens, state.maxOutputTokens))
@@ -134,7 +145,8 @@ export function createHostGateway(input: HostGatewayConfig) {
       if (c.req.raw.signal.aborted) hangUp.abort()
       else c.req.raw.signal.addEventListener('abort', onAbort, { once: true })
     }
-    let started = false
+    let accepted = false
+    let replayed = false
     const failed = async (error: unknown) => {
       if (!(error instanceof GatewayRefusal)) {
         console.error(`[agent-gateway] turn failed for ${authz.requestId}:`, error instanceof Error ? error.message : String(error))
@@ -142,7 +154,11 @@ export function createHostGateway(input: HostGatewayConfig) {
           consumerId: authz.consumerId, errorMessage: error instanceof Error ? error.message : String(error),
         })).catch(() => undefined)
       }
-      await releasePaymentAfterFailure(authz, config, error instanceof Error ? error.message : String(error), started)
+      const reason = error instanceof Error ? error.message : String(error)
+      // A host that refuses says that nothing ran. A replayed turn has already given its payment back.
+      if (!replayed) await (!accepted && error instanceof GatewayRefusal
+        ? releasePayment(authz, config, reason, true)
+        : releasePaymentAfterFailure(authz, config, reason, accepted))
         .catch((cause) => console.error(`[agent-gateway] payment release failed for ${authz.requestId}:`, cause instanceof Error ? cause.message : String(cause)))
       return worded(error)
     }
@@ -160,10 +176,16 @@ export function createHostGateway(input: HostGatewayConfig) {
         message: chat.message, history: chat.history,
         ...(chat.instructions !== undefined ? { instructions: chat.instructions } : {}),
         ...(chat.store !== undefined ? { store: chat.store } : {}),
-        ...(chat.maxOutputTokens !== undefined ? { maxOutputTokens: chat.maxOutputTokens } : {}),
+        ...(chat.maxOutputTokens !== undefined || costs(authz, config) ? { maxOutputTokens: authz.maxOutputTokens } : {}),
         stream: chat.stream, signal: hangUp.signal,
       })
-      started = true
+      accepted = true
+      if (turn.replayed === undefined && costs(authz, config)) throw new Error('openTurn must say whether a turn that costs money was replayed.')
+      if (turn.replayed) {
+        replayed = true
+        await releasePayment(authz, config, 'The turn was already answered for an earlier request.', true)
+          .catch((cause) => console.error(`[agent-gateway] payment release failed for ${authz.requestId}:`, cause instanceof Error ? cause.message : String(cause)))
+      }
     } catch (error) {
       c.req.raw.signal.removeEventListener('abort', onAbort)
       return refusalResponse(await failed(error), known)
@@ -239,7 +261,7 @@ export function createHostGateway(input: HostGatewayConfig) {
     return new Response(stream, { headers: { ...headers, 'Content-Type': 'text/event-stream; charset=utf-8' } })
   }
 
-  const model = (agent: HostAgent) => ({ id: agent.slug, object: 'model', created: 0, owned_by: agent.ownerId, ...agent.description })
+  const model = (agent: HostAgent) => ({ id: agent.slug, object: 'model', created: 0, owned_by: agent.slug, ...agent.description })
   const gateway = new Hono()
   gateway.onError((error) => {
     if (!(error instanceof GatewayRefusal)) console.error('[agent-gateway] request failed:', error.message)

@@ -391,7 +391,8 @@ export interface GatewayConfig {
    */
   apiKeyReservationLifecycle?: {
     begin(keyId: string, requestId: string): Promise<void>
-    release(keyId: string, requestId: string): Promise<void>
+    /** `unused` says that no work ran for this request, so a hold that `begin` already took is free again too. */
+    release(keyId: string, requestId: string, unused?: boolean): Promise<void>
   }
 
   claimApiKeyRequest?: (

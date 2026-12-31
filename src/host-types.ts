@@ -4,6 +4,7 @@ import type { ApiKeyInfo, ApiKeyGatewayConfig, GatewayConfig, SandboxUsageReceip
 export interface HostAgent {
   /** The agent's permanent id. */
   id: string
+  /** Never sent to a caller. Name an owner in `description.owned_by`. */
   ownerId: string
   /** The name in the address, and the `model` of every answer. */
   slug: string
@@ -38,7 +39,10 @@ export interface HostTurnRequest {
   instructions?: string
   /** OpenAI's `store`, when the client sent it. */
   store?: boolean
-  /** The client's output limit. The gateway cannot apply it to a run it does not hold. */
+  /**
+   * The most the answer may write: the client's limit, within the gateway's own. A request that costs money always has one, and it is
+   * what the payment was checked for. The gateway cannot apply it to a run it does not hold.
+   */
   maxOutputTokens?: number
   stream: boolean
   /** Ends when the caller hangs up, unless the gateway continues on disconnect. */
@@ -60,6 +64,11 @@ export type HostTurnEvent =
 /** A turn the host accepted and saved. The gateway sends nothing before it has one. */
 export interface HostTurn {
   threadId: string
+  /**
+   * True when this turn was already taken by an earlier request and this one only reads its answer. The earlier request pays for it,
+   * so this one records no usage and gets its own payment back. A host whose agents cost money must always say true or false.
+   */
+  replayed?: boolean
   /** Where a person opens the conversation. */
   url?: string
   /** More headers, sent with the first byte. */
@@ -78,7 +87,7 @@ interface HostHooks {
   resolveAgent: (slug: string, key: ApiKeyInfo | null) => Promise<HostAgent | null>
   /** The agents this key can ask. Without it there is no `GET /models`. */
   listAgents?: (key: ApiKeyInfo) => Promise<HostAgent[]>
-  /** Save the message and start the answer. Throw a `GatewayRefusal` to refuse. */
+  /** Save the message and start the answer. Throw a `GatewayRefusal` to refuse: it says that nothing ran, and frees the payment. */
   openTurn: (request: HostTurnRequest) => Promise<HostTurn>
   /** Largest request body, counted as it arrives. Defaults to 128 KB. */
   maxBodyBytes?: number
