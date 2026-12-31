@@ -1,5 +1,15 @@
 export { ApiKeyBudgetUnsupportedError } from './api-key-budget'
 export { createAgentGateway } from './middleware'
+export { createHostGateway } from './host-gateway'
+export { GatewayRefusal } from './refusal'
+export type {
+  HostAgent,
+  HostGatewayConfig,
+  HostMessage,
+  HostTurn,
+  HostTurnEvent,
+  HostTurnRequest,
+} from './host-types'
 export { maximumBillableInputTokens, reclaimPayment, SandboxStreamError } from './dispatch'
 export {
   recoverPayment,
