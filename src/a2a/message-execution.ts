@@ -7,6 +7,7 @@ import {
   renewPaymentExecution,
 } from '../dispatch'
 import { errorText } from '../error-text'
+import { reportRunError } from '../run-failure'
 import { SandboxStreamError } from '../sandbox-stream-error'
 import type { SandboxUsageReceipt } from '../types'
 import type { A2AContext } from './context'
@@ -17,7 +18,7 @@ import {
   ownsTaskExecution,
   renewTaskExecution,
 } from './execution-fence'
-import { eventStreamResponse, fail, ok, sseEvent } from './jsonrpc'
+import { fail, ok, streamResults } from './jsonrpc'
 import { releaseTaskPayment } from './payment-recovery'
 import {
   beginFinalization,
@@ -36,7 +37,7 @@ import {
 } from './task-state'
 import { clearTaskSubmission } from './task-submission-recovery'
 import { responseTextToArtifact, statusUpdate, textUpdate } from './translate'
-import { A2A_ERROR_CODES, type JSONRPCRequest, type StreamingEvent, type Task } from './types'
+import { A2A_ERROR_CODES, type JSONRPCRequest, type Task } from './types'
 
 /** How one message ended. `message/send` and `message/stream` only word it differently. */
 type MessageOutcome =
@@ -92,61 +93,24 @@ function streamMessage(
   working: Task,
   signal: AbortSignal,
 ): Response {
-  const encoder = new TextEncoder()
-  const stream = new ReadableStream({
-    start(ctrl) {
-      const write = (text: string) => {
-        if (ctrl.desiredSize === null) return
-        try {
-          ctrl.enqueue(encoder.encode(text))
-        } catch {
-          // The client can cancel between the desiredSize check and enqueue.
+  const headers = { 'X-Request-Id': authz.requestId, 'X-Agent-Slug': authz.agent.slug, 'X-Task-Id': working.id }
+  // Closing the response only ends observation. The run belongs to its task until that has ended.
+  return streamResults(c, req.id, headers, async (send) => {
+    try {
+      send(statusUpdate(working))
+      const outcome = await runMessage(ctx, authz, working, signal, (delta) => send(textUpdate(working, delta)))
+      if (outcome.task) {
+        if (outcome.kind === 'settled' && outcome.task.status.state === 'completed') {
+          send(textUpdate(working, '', true))
         }
+        send(statusUpdate(outcome.task))
+        await ctx.deliverPush(outcome.task)
       }
-      const send = (event: StreamingEvent) => write(sseEvent(req.id, event))
-      const keepaliveTimer = setInterval(() => write(': keep-alive\n\n'), 15_000)
-      void (async () => {
-        try {
-          send(statusUpdate(working))
-          const outcome = await runMessage(ctx, authz, working, signal, (delta) => send(textUpdate(working, delta)))
-          if (outcome.task) {
-            if (outcome.kind === 'settled' && outcome.task.status.state === 'completed') {
-              send(textUpdate(working, '', true))
-            }
-            send(statusUpdate(outcome.task))
-            await ctx.deliverPush(outcome.task)
-          }
-          if (outcome.kind === 'failed') await reportStreamError(ctx, authz, outcome.error)
-        } finally {
-          clearInterval(keepaliveTimer)
-          ctx.cancels.clear(working.id)
-          try {
-            if (ctrl.desiredSize !== null) ctrl.close()
-          } catch {
-            // The response may already be closed by client cancellation.
-          }
-        }
-      })()
-    },
-    // Closing the response only ends observation. The detached sandbox run
-    // remains owned by the task until it reaches a terminal state.
+      if (outcome.kind === 'failed') await reportRunError(ctx.state.obs, authz, outcome.error)
+    } finally {
+      ctx.cancels.clear(working.id)
+    }
   })
-  return eventStreamResponse(c, stream, {
-    'X-Request-Id': authz.requestId,
-    'X-Agent-Slug': authz.agent.slug,
-    'X-Task-Id': working.id,
-  })
-}
-
-async function reportStreamError(ctx: A2AContext, authz: AuthorizedRequest, error: unknown): Promise<void> {
-  try {
-    await ctx.state.obs?.onStreamError?.(
-      { requestId: authz.requestId, agentSlug: authz.agent.slug, startMs: authz.startMs },
-      { consumerId: authz.consumerId, errorMessage: errorText(error) },
-    )
-  } catch (observerError) {
-    console.error(`[a2a] stream observer failed for ${authz.requestId}:`, errorText(observerError))
-  }
 }
 
 /** Run one message in its sandbox, settle it and store its result. Every way this can end is a `MessageOutcome`. */

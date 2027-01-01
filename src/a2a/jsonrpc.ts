@@ -5,6 +5,7 @@
  */
 
 import type { Context } from 'hono'
+import { eventStream } from '../event-stream'
 import {
   A2A_ERROR_CODES,
   type JSONRPCErrorResponse,
@@ -66,17 +67,14 @@ export function fail(
   }
 }
 
-/** One server-sent event. Its `id:` line is the cursor a reconnecting client sends back as `params.lastEventId`. */
-export function sseEvent(id: string | number | null, event: StreamingEvent, eventId?: string): string {
-  const cursor = eventId && !/[\r\n]/.test(eventId) ? `id: ${eventId}\n` : ''
-  return `${cursor}data: ${JSON.stringify(ok(id, event))}\n\n`
-}
-
-/** An event stream, with the headers this request already has, such as its payment receipt. */
-export function eventStreamResponse(
+/** An event stream of results, with the headers this request already has, such as its payment receipt. */
+export function streamResults(
   c: Context,
-  body: string | ReadableStream,
+  id: string | number | null,
   headers: Record<string, string>,
+  run: (send: (event: StreamingEvent, eventId?: string) => void) => Promise<void>,
+  onHangUp?: () => void,
 ): Response {
+  const body = eventStream((send) => run((event, eventId) => send(ok(id, event), eventId)), onHangUp)
   return c.body(body, 200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', ...headers })
 }

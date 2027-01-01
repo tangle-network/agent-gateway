@@ -3,7 +3,7 @@ import { errorText } from '../error-text'
 import type { A2AContext } from './context'
 import { getTaskExecutionSource, type TaskExecutionSource } from './detached-sandbox'
 import { hasActiveTaskExecution } from './execution-fence'
-import { eventStreamResponse, fail, ok, sseEvent } from './jsonrpc'
+import { fail, ok, streamResults } from './jsonrpc'
 import { loadTask } from './task-access'
 import { reconcileTaskExecution, recoverTask } from './task-execution-recovery'
 import { isTaskFinalizing } from './task-finalization'
@@ -14,7 +14,6 @@ import {
   type JSONRPCRequest,
   type Task,
   type TaskIdParams,
-  type StreamingEvent,
 } from './types'
 
 /** The task a method names, after its caller passed the access check and anything left open was finished. */
@@ -100,52 +99,36 @@ export async function handleTasksResubscribe(c: Context, req: JSONRPCRequest, ct
   } catch (error) {
     return executionError(c, req, error)
   }
-  if (!execution) return eventStreamResponse(c, sseEvent(req.id, statusUpdate(task)), headers)
   const source = execution
+  if (!source) return streamResults(c, req.id, headers, async (send) => send(statusUpdate(task)))
   const observation = new AbortController()
-  const abortObservation = () => observation.abort()
-  if (c.req.raw.signal.aborted) abortObservation()
-  else c.req.raw.signal.addEventListener('abort', abortObservation, { once: true })
-  const encoder = new TextEncoder()
-  const stream = new ReadableStream({
-    start(ctrl) {
-      void (async () => {
-        const send = (value: StreamingEvent, eventId?: string) => {
-          if (ctrl.desiredSize === null) return
-          try {
-            ctrl.enqueue(encoder.encode(sseEvent(req.id, value, eventId)))
-          } catch {
-            observation.abort()
-          }
+  const stopObserving = () => observation.abort()
+  if (c.req.raw.signal.aborted) stopObserving()
+  else c.req.raw.signal.addEventListener('abort', stopObserving, { once: true })
+  return streamResults(c, req.id, headers, async (send) => {
+    send(statusUpdate(task))
+    let observationError: unknown
+    try {
+      for await (const event of source.events({
+        ...(params.lastEventId ? { since: params.lastEventId } : {}),
+        signal: observation.signal,
+      })) {
+        if (event.type === 'message.part.updated' && event.data?.delta) {
+          send(textUpdate(task, source.translateText(event.data.delta)), event.id)
         }
-        send(statusUpdate(task))
-        let observationError: unknown
-        try {
-          for await (const event of source.events({
-            ...(params.lastEventId ? { since: params.lastEventId } : {}),
-            signal: observation.signal,
-          })) {
-            if (event.type === 'message.part.updated' && event.data?.delta) {
-              send(textUpdate(task, source.translateText(event.data.delta)), event.id)
-            }
-          }
-        } catch (error) {
-          observationError = error
-        }
-        if (!observation.signal.aborted) {
-          try {
-            send(statusUpdate(await reconcileTaskExecution(task, ctx, slug, true), observationError))
-          } catch (error) {
-            send({ ...statusUpdate(await ctx.taskStore.get(task.id) ?? task, error), final: false })
-          }
-        }
-        c.req.raw.signal.removeEventListener('abort', abortObservation)
-        try { ctrl.close() } catch { /* client disconnected */ }
-      })()
-    },
-    cancel: abortObservation,
-  })
-  return eventStreamResponse(c, stream, headers)
+      }
+    } catch (error) {
+      observationError = error
+    }
+    if (!observation.signal.aborted) {
+      try {
+        send(statusUpdate(await reconcileTaskExecution(task, ctx, slug, true), observationError))
+      } catch (error) {
+        send({ ...statusUpdate(await ctx.taskStore.get(task.id) ?? task, error), final: false })
+      }
+    }
+    c.req.raw.signal.removeEventListener('abort', stopObserving)
+  }, stopObserving)
 }
 
 function executionError(c: Context, req: JSONRPCRequest, error: unknown): Response {

@@ -1,3 +1,6 @@
+import type { HonoRequest } from 'hono'
+
+import { BodyTooLargeError, readJsonBody } from './json-body'
 import { GatewayRefusal } from './refusal'
 import type { HostMessage } from './host-types'
 
@@ -12,30 +15,17 @@ export interface HostChat {
   maxOutputTokens?: number
 }
 
-/** Read a JSON body and stop at the limit, whatever length its header claims. */
-export async function readJson(request: Request, limit: number): Promise<Record<string, unknown>> {
-  if (request.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+export async function readJson(request: HonoRequest, limit: number): Promise<Record<string, unknown>> {
+  if (request.header('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
     throw new GatewayRefusal(415, 'invalid_content_type', 'Send application/json.')
   }
-  const chunks: Uint8Array[] = []
-  let size = 0
-  const reader = request.body?.getReader()
-  while (reader) {
-    const { done, value } = await reader.read()
-    if (done) break
-    size += value.byteLength
-    if (size > limit) {
-      await reader.cancel().catch(() => undefined)
-      throw new GatewayRefusal(413, 'body_too_large', 'Request body is too large.')
-    }
-    chunks.push(value)
-  }
-  const bytes = new Uint8Array(size)
-  let at = 0
-  for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.byteLength }
   let body: unknown
-  try { body = JSON.parse(new TextDecoder().decode(bytes)) } catch {
-    throw new GatewayRefusal(400, 'invalid_json', 'Send valid JSON.')
+  try {
+    body = await readJsonBody(request, limit)
+  } catch (error) {
+    throw error instanceof BodyTooLargeError
+      ? new GatewayRefusal(413, 'body_too_large', 'Request body is too large.')
+      : new GatewayRefusal(400, 'invalid_json', 'Send valid JSON.')
   }
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new GatewayRefusal(400, 'invalid_json', 'Send a JSON object.')

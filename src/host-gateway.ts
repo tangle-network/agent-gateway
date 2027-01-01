@@ -1,5 +1,6 @@
 import { type Context, Hono } from 'hono'
 
+import { chatCompletion, completionUsage, followCaller, streamAnswer } from './chat-answer'
 import { claimFailure } from './claim-failure'
 import {
   type AuthorizedRequest,
@@ -8,16 +9,17 @@ import {
   claimPayment,
   markPaymentExecutionStarted,
   releasePayment,
-  releasePaymentAfterFailure,
   renewPaymentExecution,
   settleAndRecord,
 } from './dispatch'
+import { errorText } from './error-text'
 import { prepareGateway } from './gateway-state'
 import { type HostChat, readChat, readJson } from './host-chat'
 import type { HostAgent, HostGatewayConfig, HostTurn, HostTurnEvent } from './host-types'
-import type { RequestContext } from './observer'
 import { paymentMethods } from './payment-methods'
 import { GatewayRefusal } from './refusal'
+import { logReleaseFailure } from './request-log'
+import { paymentHeaders, releaseFailedRun, reportRunError } from './run-failure'
 import type { AgentMeta, ApiKeyInfo, CreateAgentGatewayConfig, GatewayConfig } from './types'
 
 const answerHeaders = { 'Cache-Control': 'private, no-store', 'X-Should-Retry': 'false' }
@@ -137,29 +139,18 @@ export function createHostGateway(input: HostGatewayConfig) {
       return claimFailure(c, authz, config, state.obs, error)
     }
 
-    const ctx: RequestContext = { requestId: authz.requestId, agentSlug: agent.slug, startMs: authz.startMs }
-    const hangUp = new AbortController()
-    const stopWithCaller = !config.continueOnDisconnect
-    const onAbort = () => hangUp.abort()
-    if (stopWithCaller) {
-      if (c.req.raw.signal.aborted) hangUp.abort()
-      else c.req.raw.signal.addEventListener('abort', onAbort, { once: true })
-    }
+    const caller = followCaller(c.req.raw, config)
     let accepted = false
     let replayed = false
     const failed = async (error: unknown) => {
       if (!(error instanceof GatewayRefusal)) {
-        console.error(`[agent-gateway] turn failed for ${authz.requestId}:`, error instanceof Error ? error.message : String(error))
-        await Promise.resolve(state.obs?.onStreamError?.(ctx, {
-          consumerId: authz.consumerId, errorMessage: error instanceof Error ? error.message : String(error),
-        })).catch(() => undefined)
+        console.error(`[agent-gateway] turn failed for ${authz.requestId}:`, errorText(error))
+        await reportRunError(state.obs, authz, error)
       }
-      const reason = error instanceof Error ? error.message : String(error)
       // A host that refuses says that nothing ran. A replayed turn has already given its payment back.
       if (!replayed) await (!accepted && error instanceof GatewayRefusal
-        ? releasePayment(authz, config, reason, true)
-        : releasePaymentAfterFailure(authz, config, reason, accepted))
-        .catch((cause) => console.error(`[agent-gateway] payment release failed for ${authz.requestId}:`, cause instanceof Error ? cause.message : String(cause)))
+        ? logReleaseFailure(authz, releasePayment(authz, config, error.message, true))
+        : releaseFailedRun(authz, config, error, accepted))
       return worded(error)
     }
 
@@ -177,17 +168,16 @@ export function createHostGateway(input: HostGatewayConfig) {
         ...(chat.instructions !== undefined ? { instructions: chat.instructions } : {}),
         ...(chat.store !== undefined ? { store: chat.store } : {}),
         ...(chat.maxOutputTokens !== undefined || costs(authz, config) ? { maxOutputTokens: authz.maxOutputTokens } : {}),
-        stream: chat.stream, signal: hangUp.signal,
+        stream: chat.stream, signal: caller.signal,
       })
       accepted = true
       if (turn.replayed === undefined && costs(authz, config)) throw new Error('openTurn must say whether a turn that costs money was replayed.')
       if (turn.replayed) {
         replayed = true
-        await releasePayment(authz, config, 'The turn was already answered for an earlier request.', true)
-          .catch((cause) => console.error(`[agent-gateway] payment release failed for ${authz.requestId}:`, cause instanceof Error ? cause.message : String(cause)))
+        await logReleaseFailure(authz, releasePayment(authz, config, 'The turn was already answered for an earlier request.', true))
       }
     } catch (error) {
-      c.req.raw.signal.removeEventListener('abort', onAbort)
+      caller.release()
       return refusalResponse(await failed(error), known)
     }
 
@@ -197,68 +187,37 @@ export function createHostGateway(input: HostGatewayConfig) {
       'X-Tangle-Thread-Id': turn.threadId,
       'X-Tangle-Turn-Id': turnId,
       ...(turn.url ? { Location: turn.url } : {}),
-      ...(authz.mppChargeOperation ? { 'Payment-Receipt': authz.mppChargeOperation.receipt } : {}),
-      ...(authz.paymentRecoveryId ? { 'X-Payment-Operation-Id': authz.paymentRecoveryId } : {}),
+      ...paymentHeaders(authz),
       ...turn.headers,
     }
-    const id = 'chatcmpl-' + turnId
-    const created = Math.floor(Date.now() / 1000)
+    const completion = chatCompletion('chatcmpl-' + turnId, agent.slug)
     const saved = { thread_id: turn.threadId, turn_id: turnId, ...(turn.url ? { url: turn.url } : {}) }
-    const usageOf = (finish: Finish) => finish.usage && { usage: {
-      prompt_tokens: finish.usage.inputTokens, completion_tokens: finish.usage.outputTokens,
-      total_tokens: finish.usage.inputTokens + finish.usage.outputTokens,
-    } }
+    const usageOf = (finish: Finish) => finish.usage && { usage: completionUsage(finish.usage) }
 
     if (!chat.stream) {
       let text = ''
       try {
         const finish = await runTurn(authz, config, turn, (delta) => { text += delta })
-        return Response.json({
-          id, object: 'chat.completion', created, model: agent.slug,
-          choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: finish.reason ?? 'stop' }],
-          ...usageOf(finish), ...finish.fields, ...saved,
-        }, { headers })
+        return Response.json({ ...completion.whole(text, finish.reason), ...usageOf(finish), ...finish.fields, ...saved }, { headers })
       } catch (error) {
         return refusalResponse(await failed(error), headers)
       } finally {
-        c.req.raw.signal.removeEventListener('abort', onAbort)
+        caller.release()
       }
     }
 
-    const encoder = new TextEncoder()
-    let listening = true
-    let ended!: () => void
-    const running = new Promise<void>((resolve) => { ended = resolve })
-    const stream = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        const send = (line: string) => { if (listening) controller.enqueue(encoder.encode(line + '\n\n')) }
-        const chunk = (delta: Record<string, unknown>, finish: string | null, more?: Record<string, unknown>) => send('data: ' + JSON.stringify({
-          id, object: 'chat.completion.chunk', created, model: agent.slug, choices: [{ index: 0, delta, finish_reason: finish }], ...more,
-        }))
-        const alive = setInterval(() => send(': keep-alive'), 15_000)
-        try {
-          chunk({ role: 'assistant', content: '' }, null)
-          const finish = await runTurn(authz, config, turn, (delta) => chunk({ content: delta }, null))
-          chunk({}, finish.reason ?? 'stop', { ...finish.fields, ...saved })
-          const usage = usageOf(finish)
-          if (chat.includeUsage && usage) send('data: ' + JSON.stringify({ id, object: 'chat.completion.chunk', created, model: agent.slug, choices: [], ...usage }))
-          send('data: [DONE]')
-        } catch (error) {
-          send('data: ' + JSON.stringify({ ...(await failed(error)).body(), ...saved }))
-        } finally {
-          clearInterval(alive)
-          c.req.raw.signal.removeEventListener('abort', onAbort)
-          if (listening) { listening = false; controller.close() }
-          ended()
-        }
-      },
-      cancel() {
-        listening = false
-        if (stopWithCaller) hangUp.abort()
-      },
+    return streamAnswer(config, caller, { ...headers, 'Content-Type': 'text/event-stream; charset=utf-8' }, async (send) => {
+      try {
+        send(completion.chunk({ role: 'assistant', content: '' }))
+        const finish = await runTurn(authz, config, turn, (content) => send(completion.chunk({ content })))
+        send({ ...completion.chunk({}, finish.reason ?? 'stop'), ...finish.fields, ...saved })
+        const usage = usageOf(finish)
+        if (chat.includeUsage && usage) send({ ...completion.chunk({}), choices: [], ...usage })
+        send('[DONE]')
+      } catch (error) {
+        send({ ...(await failed(error)).body(), ...saved })
+      }
     })
-    config.continueOnDisconnect?.(running)
-    return new Response(stream, { headers: { ...headers, 'Content-Type': 'text/event-stream; charset=utf-8' } })
   }
 
   const model = (agent: HostAgent) => ({ id: agent.slug, object: 'model', created: 0, owned_by: agent.slug, ...agent.description })
@@ -280,9 +239,9 @@ export function createHostGateway(input: HostGatewayConfig) {
   gateway.get('/agents/:slug', describe)
   gateway.get('/agents/:slug/chat/completions', describe)
   gateway.post('/agents/:slug/chat/completions', async (c) =>
-    answer(c, c.req.param('slug'), readChat(await readJson(c.req.raw, maxBodyBytes))))
+    answer(c, c.req.param('slug'), readChat(await readJson(c.req, maxBodyBytes))))
   gateway.post('/chat/completions', async (c) => {
-    const chat = readChat(await readJson(c.req.raw, maxBodyBytes))
+    const chat = readChat(await readJson(c.req, maxBodyBytes))
     if (!chat.model) throw new GatewayRefusal(400, 'unsupported_request', 'Name the agent in model. GET /v1/models lists the ones your key can ask.')
     return answer(c, chat.model, chat)
   })
