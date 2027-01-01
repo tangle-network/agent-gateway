@@ -1421,6 +1421,51 @@ describe('POST /:slug/chat/completions — request validation', () => {
     expect(res.status).toBe(413)
   })
 
+  it('stops reading a body that is larger than its headers say', async () => {
+    const sizes: number[] = []
+    const { app } = buildHarness({ observer: { onBodyTooLarge: (_, bytes) => { sizes.push(bytes) } } })
+    const res = await app.request('/v1/agents/test-agent/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Payment-Signature': buildSpendAuth() },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], padding: 'x'.repeat(70_000) }),
+    })
+    expect(res.status).toBe(413)
+    expect(sizes[0]).toBeGreaterThan(65_536)
+  })
+
+  it('answers a request whose body an earlier middleware has read, with one id for the whole stream', async () => {
+    const { app } = buildHarness()
+    const host = new Hono()
+    host.use('*', async (c, next) => { await c.req.json(); await next() })
+    host.route('/', app)
+    const res = await host.request('/v1/agents/test-agent/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Payment-Signature': buildSpendAuth() },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], stream: true }),
+    })
+    expect(res.status).toBe(200)
+    const chunks = (await res.text()).split('\n\n').filter((line) => line.startsWith('data: {'))
+      .map((line) => JSON.parse(line.slice(6)) as { id: string })
+    expect(chunks.length).toBeGreaterThan(2)
+    expect(new Set(chunks.map((chunk) => chunk.id)).size).toBe(1)
+  })
+
+  it('keeps a paid answer when the host reads the body after the gateway', async () => {
+    const { app } = buildHarness()
+    const body = '{ "messages": [{ "role": "user", "content": "hi" }] }'
+    const seen: unknown[] = []
+    const host = new Hono()
+    host.use('*', async (c, next) => { await next(); seen.push(await c.req.text(), await c.req.json()) })
+    host.route('/', app)
+    const res = await host.request('/v1/agents/test-agent/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Payment-Signature': buildSpendAuth() },
+      body,
+    })
+    expect(res.status).toBe(200)
+    expect(seen).toEqual([body, JSON.parse(body)])
+  })
+
   it('returns 400 on invalid JSON', async () => {
     const { app } = buildHarness()
     const res = await app.request('/v1/agents/test-agent/chat/completions', {

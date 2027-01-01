@@ -1,10 +1,10 @@
-import { SandboxStreamError } from './dispatch-sandbox'
-import { ApiKeyBudgetUnsupportedError } from './api-key-budget'
-import { Hono } from 'hono'
+import { type Context, Hono } from 'hono'
 
-import { isChatMessageArray } from './chat-input'
 import { createA2AHandlers } from './a2a/handler'
 import { InMemoryTaskStore } from './a2a/task-store'
+import { ApiKeyBudgetUnsupportedError } from './api-key-budget'
+import { chatCompletion, completionUsage, followCaller, streamAnswer } from './chat-answer'
+import { isChatMessageArray } from './chat-input'
 import { claimFailure } from './claim-failure'
 import {
   type AuthorizedRequest,
@@ -15,19 +15,23 @@ import {
   claimPayment,
   buildGatewaySandboxContext,
   dispatchSandboxStreamRich,
-  releasePaymentAfterFailure,
   settleAndRecord,
 } from './dispatch'
+import { errorText } from './error-text'
 import { prepareGateway } from './gateway-state'
-import { type GatewayObserver, type RequestContext, generateRequestId } from './observer'
+import { BodyTooLargeError, readJsonBody } from './json-body'
+import { type GatewayObserver, generateRequestId } from './observer'
 import { paymentMethods } from './payment-methods'
+import { paymentHeaders, releaseFailedRun, reportRunError } from './run-failure'
 import type {
-  ChatCompletionChunk,
   ChatCompletion,
   ChatCompletionRequest,
   CreateAgentGatewayConfig,
   GatewayConfig,
+  SandboxUsageReceipt,
 } from './types'
+
+const MAX_CHAT_BODY_BYTES = 64 * 1024
 
 /**
  * Create a Hono router that serves the agent gateway.
@@ -74,30 +78,18 @@ export function createAgentGateway(inputConfig: CreateAgentGatewayConfig) {
   gw.post('/:slug/chat/completions', async (c) => {
     const slug = c.req.param('slug')
 
-    // Body size limit (before parsing — DoS prevention).
-    const contentLength = Number.parseInt(c.req.header('Content-Length') ?? '0', 10)
-    if (contentLength > 65536) {
-      const requestId = generateRequestId()
-      await obs?.onBodyTooLarge?.(
-        { requestId, agentSlug: slug, startMs: Date.now() },
-        contentLength,
-      )
-      return c.json(
-        {
-          error: {
-            message: 'Request body too large (max 64KB)',
-            type: 'invalid_request',
-          },
-        },
-        413,
-      )
-    }
-
     let input: unknown
     try {
-      input = await c.req.json()
-    } catch {
-      return c.json({ error: { message: 'Invalid JSON', type: 'invalid_request' } }, 400)
+      input = await readJsonBody(c.req, MAX_CHAT_BODY_BYTES)
+    } catch (error) {
+      if (!(error instanceof BodyTooLargeError)) {
+        return c.json({ error: { message: 'Invalid JSON', type: 'invalid_request' } }, 400)
+      }
+      await obs?.onBodyTooLarge?.(
+        { requestId: generateRequestId(), agentSlug: slug, startMs: Date.now() },
+        error.bytes,
+      )
+      return c.json({ error: { message: 'Request body too large (max 64KB)', type: 'invalid_request' } }, 413)
     }
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       return c.json({ error: { message: 'JSON object required', type: 'invalid_request' } }, 400)
@@ -134,9 +126,7 @@ export function createAgentGateway(inputConfig: CreateAgentGatewayConfig) {
       return claimFailure(c, authz, config, obs, error)
     }
 
-    return body.stream === true
-      ? streamChatCompletions(c, authz, config, obs)
-      : completeChatCompletion(c, authz, config, obs)
+    return answerChat(c, authz, config, obs, body.stream === true)
   })
 
   // --- A2A protocol surface (Google Agent-to-Agent, JSON-RPC 2.0 + AgentCard) ---
@@ -160,9 +150,9 @@ export function createAgentGateway(inputConfig: CreateAgentGatewayConfig) {
       // Keep A2A unavailable until its owner supplies atomic methods.
       console.error(
         '[agent-gateway] A2A is unavailable until its task store is configured with atomic methods:',
-        error instanceof Error ? error.message : String(error),
+        errorText(error),
       )
-      const unavailable = (c: import('hono').Context) => c.json(
+      const unavailable = (c: Context) => c.json(
         { error: 'A2A task persistence is not configured for concurrent workers' },
         503,
       )
@@ -183,94 +173,122 @@ export namespace createAgentGateway {
   export const paymentProtocolVersion = 2 as const
 }
 
-interface ChatCompletionRun {
-  text: string
-  usage: import('./types').SandboxUsageReceipt
-}
-
-interface ChatCompletionCallbacks {
-  onText?: (delta: string) => void
-  onActivity?: () => void
-  onUsage?: (usage: import('./types').SandboxUsageReceipt) => void
-}
-
-const DEFAULT_INPUT_REQUIRED_MESSAGE = 'Additional input is required.'
-
-function inputRequiredMessage(prompt?: string): string {
-  const trimmed = prompt?.trim()
-  return trimmed || DEFAULT_INPUT_REQUIRED_MESSAGE
-}
-
-/** Consume one sandbox run and normalize its output for both OpenAI modes. */
-async function runChatCompletion(
+/** Run one paid chat turn and settle it. When this throws, the payment is given back and the observer knows. */
+async function runChatTurn(
   authz: AuthorizedRequest,
   config: GatewayConfig,
+  obs: GatewayObserver | undefined,
   signal: AbortSignal,
-  callbacks: ChatCompletionCallbacks = {},
-): Promise<ChatCompletionRun> {
+  onText?: (delta: string) => void,
+): Promise<{ text: string; usage: SandboxUsageReceipt }> {
   let text = ''
-  let usage: import('./types').SandboxUsageReceipt | undefined
+  let usage: SandboxUsageReceipt | undefined
+  let workObserved = false
+  const say = (delta: string) => {
+    text += delta
+    onText?.(delta)
+  }
+  try {
+    for await (const event of dispatchSandboxStreamRich(
+      authz.agent,
+      authz.userMessage,
+      authz.consumerId,
+      config,
+      signal,
+      authz.threadId,
+      authz.maxOutputTokens,
+      () => beginPaymentExecution(authz, config),
+      authz.paymentOperation !== undefined || authz.mppChargeOperation !== undefined,
+      async () => {
+        if (authz.paymentRecoveryId) workObserved = true
+        await markPaymentExecutionStarted(authz, config)
+      },
+      authz.executionBudget.maxInputTokens,
+      () => renewPaymentExecution(authz, config),
+      buildGatewaySandboxContext(authz),
+    )) {
+      if (event.kind === 'usage') {
+        usage = event.usage
+        continue
+      }
+      workObserved = true
+      if (event.kind === 'text') {
+        say(event.delta)
+      } else if (event.kind === 'input-required') {
+        const prompt = event.prompt?.trim() || 'Additional input is required.'
+        say(text ? `\n\n${prompt}` : prompt)
+      }
+    }
+    if (!usage) throw new Error('sandbox did not provide a usage receipt')
+    await settleAndRecord(authz.agent, authz, usage, config, obs)
+    return { text, usage }
+  } catch (error) {
+    await reportRunError(obs, authz, error)
+    await releaseFailedRun(authz, config, error, workObserved, usage)
+    throw error
+  }
+}
 
-  for await (const event of dispatchSandboxStreamRich(
-    authz.agent,
-    authz.userMessage,
-    authz.consumerId,
-    config,
-    signal,
-    authz.threadId,
-    authz.maxOutputTokens,
-    () => beginPaymentExecution(authz, config),
-    authz.paymentOperation !== undefined || authz.mppChargeOperation !== undefined,
-    async () => {
-      if (authz.paymentRecoveryId) callbacks.onActivity?.()
-      await markPaymentExecutionStarted(authz, config)
-    },
-    authz.executionBudget.maxInputTokens,
-    () => renewPaymentExecution(authz, config),
-    buildGatewaySandboxContext(authz),
-  )) {
-    if (event.kind === 'text') {
-      text += event.delta
-      callbacks.onActivity?.()
-      callbacks.onText?.(event.delta)
-    } else if (event.kind === 'input-required') {
-      const prompt = inputRequiredMessage(event.prompt)
-      const delta = text.length > 0 ? `\n\n${prompt}` : prompt
-      text += delta
-      callbacks.onActivity?.()
-      callbacks.onText?.(delta)
-    } else if (event.kind === 'activity') {
-      callbacks.onActivity?.()
-    } else {
-      usage = event.usage
-      callbacks.onUsage?.(usage)
+/** Answer one paid chat request, whole or as a stream. */
+async function answerChat(
+  c: Context,
+  authz: AuthorizedRequest,
+  config: GatewayConfig,
+  obs: GatewayObserver | undefined,
+  stream: boolean,
+): Promise<Response> {
+  const caller = followCaller(c.req.raw, config)
+  const completion = chatCompletion(`chatcmpl-${authz.requestId}`, authz.agent.slug)
+
+  if (!stream) {
+    try {
+      const { text, usage } = await runChatTurn(authz, config, obs, caller.signal)
+      return c.json(
+        { ...completion.whole(text), usage: completionUsage(usage) } satisfies ChatCompletion,
+        { headers: completionHeaders(authz, true) },
+      )
+    } catch (error) {
+      return c.json(failureBody(error), {
+        status: error instanceof ApiKeyBudgetUnsupportedError ? 503 : 500,
+        headers: completionHeaders(authz, false),
+      })
+    } finally {
+      caller.release()
     }
   }
 
-  if (!usage) throw new Error('sandbox did not provide a usage receipt')
-  return { text, usage }
+  return streamAnswer(config, caller, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    ...completionHeaders(authz, false),
+  }, async (send) => {
+    send(completion.chunk({ role: 'assistant' }))
+    try {
+      await runChatTurn(authz, config, obs, caller.signal, (content) => send(completion.chunk({ content })))
+      send(completion.chunk({}, 'stop'))
+      send('[DONE]')
+    } catch (error) {
+      if (!caller.signal.aborted) send(failureBody(error))
+    }
+  })
 }
 
-function safeCompletionErrorMessage(error: unknown): string {
-  const rawMessage = error instanceof Error ? error.message : String(error)
-  // Never expose stack traces or absolute paths from sandbox internals.
-  return rawMessage.includes('/') || rawMessage.includes('\\')
-    ? 'Internal agent error'
-    : rawMessage
-}
-
-function completionHeaders(
-  authz: AuthorizedRequest,
-  paymentSettled: boolean,
-): Record<string, string> {
-  const {
-    agent,
-    paymentMethod,
-    requestId,
-    rateLimitRemaining,
-  } = authz
+function failureBody(error: unknown) {
+  const message = errorText(error)
   return {
-    'X-Request-Id': requestId,
+    error: {
+      // Never expose stack traces or absolute paths from sandbox internals.
+      message: message.includes('/') || message.includes('\\') ? 'Internal agent error' : message,
+      type: 'server_error',
+      ...(error instanceof ApiKeyBudgetUnsupportedError ? { code: error.code } : {}),
+    },
+  }
+}
+
+function completionHeaders(authz: AuthorizedRequest, paymentSettled: boolean): Record<string, string> {
+  const { agent, paymentMethod, rateLimitRemaining } = authz
+  return {
+    'X-Request-Id': authz.requestId,
     'X-Agent-Slug': agent.slug,
     'X-Agent-Hosting': agent.sandboxEndpoint ? 'sovereign' : 'centralized',
     ...(authz.threadId ? { 'X-Tangle-Thread-Id': authz.threadId } : {}),
@@ -278,264 +296,7 @@ function completionHeaders(
     'X-Payment-Settled': paymentSettled
       ? 'true'
       : paymentMethod === 'x402' || authz.paymentOperation ? 'pending' : 'true',
-    ...(authz.mppChargeOperation
-      ? { 'Payment-Receipt': authz.mppChargeOperation.receipt }
-      : {}),
-    ...(authz.paymentRecoveryId
-      ? { 'X-Payment-Operation-Id': authz.paymentRecoveryId }
-      : {}),
-    ...(rateLimitRemaining !== undefined
-      ? { 'X-RateLimit-Remaining': String(rateLimitRemaining) }
-      : {}),
+    ...paymentHeaders(authz),
+    ...(rateLimitRemaining !== undefined ? { 'X-RateLimit-Remaining': String(rateLimitRemaining) } : {}),
   }
-}
-
-async function reportCompletionError(
-  obs: GatewayObserver | undefined,
-  ctx: RequestContext,
-  consumerId: string,
-  error: unknown,
-): Promise<void> {
-  try {
-    await obs?.onStreamError?.(ctx, {
-      consumerId,
-      errorMessage: error instanceof Error ? error.message : String(error),
-    })
-  } catch (observerError) {
-    console.error(
-      `[agent-gateway] stream observer failed for ${ctx.requestId}:`,
-      observerError instanceof Error ? observerError.message : String(observerError),
-    )
-  }
-}
-
-async function releaseCompletionAfterFailure(
-  authz: AuthorizedRequest,
-  config: GatewayConfig,
-  error: unknown,
-  workObserved: boolean,
-  usage: import('./types').SandboxUsageReceipt | undefined,
-): Promise<void> {
-  try {
-    await releasePaymentAfterFailure(
-      authz,
-      config,
-      error instanceof Error ? error.message : String(error),
-      workObserved || usage !== undefined,
-      error instanceof SandboxStreamError ? usage : undefined,
-    )
-  } catch (releaseError) {
-    console.error(
-      `[agent-gateway] payment release failed for ${authz.requestId}:`,
-      releaseError instanceof Error ? releaseError.message : String(releaseError),
-    )
-  }
-}
-
-async function completeChatCompletion(
-  c: import('hono').Context,
-  authz: AuthorizedRequest,
-  config: GatewayConfig,
-  obs: GatewayObserver | undefined,
-): Promise<Response> {
-  let usage: import('./types').SandboxUsageReceipt | undefined
-  let workObserved = false
-  const requestSignal = c.req.raw.signal
-  const abortController = new AbortController()
-  const abortFromRequest = () => abortController.abort()
-  const continueOnDisconnect = config.continueOnDisconnect
-  if (!continueOnDisconnect) {
-    if (requestSignal.aborted) abortFromRequest()
-    else requestSignal.addEventListener('abort', abortFromRequest, { once: true })
-  }
-  const ctx: RequestContext = {
-    requestId: authz.requestId,
-    agentSlug: authz.agent.slug,
-    startMs: authz.startMs,
-  }
-
-  try {
-    const completion = await runChatCompletion(authz, config, abortController.signal, {
-      onText: () => { workObserved = true },
-      onActivity: () => { workObserved = true },
-      onUsage: (nextUsage) => { usage = nextUsage },
-    })
-    usage = completion.usage
-    await settleAndRecord(
-      authz.agent,
-      authz,
-      completion.usage,
-      config,
-      obs,
-    )
-
-    const response: ChatCompletion = {
-      id: `chatcmpl-${Date.now()}`,
-      object: 'chat.completion',
-      created: Math.floor(Date.now() / 1000),
-      model: authz.agent.slug,
-      choices: [{
-        index: 0,
-        message: { role: 'assistant', content: completion.text },
-        finish_reason: 'stop',
-      }],
-      usage: {
-        prompt_tokens: completion.usage.inputTokens,
-        completion_tokens: completion.usage.outputTokens,
-        total_tokens: completion.usage.inputTokens + completion.usage.outputTokens,
-      },
-    }
-    return c.json(response, {
-      headers: completionHeaders(authz, true),
-    })
-  } catch (error) {
-    await reportCompletionError(obs, ctx, authz.consumerId, error)
-    await releaseCompletionAfterFailure(authz, config, error, workObserved, usage)
-    return c.json(
-      { error: { message: safeCompletionErrorMessage(error), type: 'server_error', ...(error instanceof ApiKeyBudgetUnsupportedError ? { code: error.code } : {}) } },
-      {
-        status: error instanceof ApiKeyBudgetUnsupportedError ? 503 : 500,
-        headers: completionHeaders(authz, false),
-      },
-    )
-  } finally {
-    if (!continueOnDisconnect) {
-      requestSignal.removeEventListener('abort', abortFromRequest)
-    }
-  }
-}
-
-/**
- * Drain the sandbox stream into an OpenAI-shaped SSE response, settle the
- * payment, fire observer hooks. Identical pre-refactor behavior, just lifted
- * out of the handler so the A2A wrapper can reach the same dispatch path
- * without duplicating it.
- */
-function streamChatCompletions(
-  c: import('hono').Context,
-  authz: AuthorizedRequest,
-  config: GatewayConfig,
-  obs: GatewayObserver | undefined,
-): Response {
-  const {
-    agent,
-    consumerId,
-    requestId,
-  } = authz
-  let usage: import('./types').SandboxUsageReceipt | undefined
-  let workObserved = false
-  let clientDisconnected = false
-  const requestSignal = c.req.raw.signal
-  const abortController = new AbortController()
-  const abortFromRequest = () => abortController.abort()
-  const continueOnDisconnect = config.continueOnDisconnect
-  if (!continueOnDisconnect) {
-    if (requestSignal.aborted) abortFromRequest()
-    else requestSignal.addEventListener('abort', abortFromRequest, { once: true })
-  }
-  let finishBackgroundTask!: () => void
-  const backgroundTask = new Promise<void>((resolve) => {
-    finishBackgroundTask = resolve
-  })
-  const ctx: RequestContext = {
-    requestId,
-    agentSlug: agent.slug,
-    startMs: authz.startMs,
-  }
-
-  const stream = new ReadableStream({
-    async start(controller) {
-      const encoder = new TextEncoder()
-      const sendChunk = (delta: string, role?: string) => {
-        if (clientDisconnected || controller.desiredSize === null) return
-        const chunk: ChatCompletionChunk = {
-          id: `chatcmpl-${Date.now()}`,
-          object: 'chat.completion.chunk',
-          created: Math.floor(Date.now() / 1000),
-          model: agent.slug,
-          choices: [{ index: 0, delta: role ? { role } : { content: delta }, finish_reason: null }],
-        }
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`))
-      }
-      const sendKeepalive = () => {
-        if (clientDisconnected || controller.desiredSize === null) return
-        controller.enqueue(encoder.encode(': keep-alive\n\n'))
-      }
-      const keepaliveTimer = setInterval(sendKeepalive, 15_000)
-
-      try {
-        sendChunk('', 'assistant')
-        const completion = await runChatCompletion(authz, config, abortController.signal, {
-          onText: sendChunk,
-          onActivity: () => { workObserved = true },
-          onUsage: (nextUsage) => { usage = nextUsage },
-        })
-        usage = completion.usage
-
-        await settleAndRecord(
-          agent,
-          authz,
-          usage,
-          config,
-          obs,
-        )
-
-        const done: ChatCompletionChunk = {
-          id: `chatcmpl-${Date.now()}`,
-          object: 'chat.completion.chunk',
-          created: Math.floor(Date.now() / 1000),
-          model: agent.slug,
-          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-        }
-        if (!clientDisconnected && controller.desiredSize !== null) {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(done)}\n\n`))
-          controller.enqueue(encoder.encode('data: [DONE]\n\n'))
-        }
-      } catch (err) {
-        const safeMessage = safeCompletionErrorMessage(err)
-        await reportCompletionError(obs, ctx, consumerId, err)
-        await releaseCompletionAfterFailure(authz, config, err, workObserved, usage)
-        if (
-          !clientDisconnected &&
-          !abortController.signal.aborted &&
-          controller.desiredSize !== null
-        ) {
-          controller.enqueue(
-            encoder.encode(
-              `data: ${JSON.stringify({ error: { message: safeMessage, type: 'server_error', ...(err instanceof ApiKeyBudgetUnsupportedError ? { code: err.code } : {}) } })}\n\n`,
-            ),
-          )
-        }
-      } finally {
-        clearInterval(keepaliveTimer)
-        if (!continueOnDisconnect) {
-          requestSignal.removeEventListener('abort', abortFromRequest)
-        }
-        finishBackgroundTask()
-        if (!clientDisconnected && controller.desiredSize !== null) controller.close()
-      }
-    },
-    cancel() {
-      clientDisconnected = true
-      if (!continueOnDisconnect) abortController.abort()
-    },
-  })
-
-  if (continueOnDisconnect) {
-    try {
-      continueOnDisconnect(backgroundTask)
-    } catch (error) {
-      abortController.abort()
-      void stream.cancel()
-      throw error
-    }
-  }
-
-  return new Response(stream, {
-    headers: {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      ...completionHeaders(authz, false),
-    },
-  })
 }

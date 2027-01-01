@@ -22,10 +22,9 @@ import {
   claimPayment,
 } from '../dispatch'
 import { errorText } from '../error-text'
-import type {
-  ChatMessage,
-  GatewayConfig,
-} from '../types'
+import { BodyTooLargeError, readJsonBody } from '../json-body'
+import { paymentHeaders } from '../run-failure'
+import type { ChatMessage, GatewayConfig } from '../types'
 import { buildAgentCard } from './agent-card'
 import { a2aConfig, type A2AContext } from './context'
 import { fail, ok, parseEnvelope } from './jsonrpc'
@@ -64,8 +63,6 @@ import {
 } from './types'
 
 const MAX_A2A_BODY_BYTES = 64 * 1024
-
-class RequestBodyTooLargeError extends Error {}
 
 export function createA2AHandlers(deps: {
   config: GatewayConfig
@@ -121,23 +118,13 @@ export function createA2AHandlers(deps: {
       return c.json(fail(null, A2A_ERROR_CODES.INVALID_REQUEST, 'slug required'), 400)
     }
 
-    // Body size limit (DoS prevention) — mirrors the OpenAI-compat handler.
-    const contentLength = Number.parseInt(c.req.header('Content-Length') ?? '0', 10)
-    if (contentLength > MAX_A2A_BODY_BYTES) {
-      return c.json(fail(null, A2A_ERROR_CODES.INVALID_REQUEST, 'request body too large (max 64KB)'), 413)
-    }
-
     let raw: unknown
     try {
-      raw = await readJsonBody(c.req.raw)
+      raw = await readJsonBody(c.req, MAX_A2A_BODY_BYTES)
     } catch (error) {
-      if (error instanceof RequestBodyTooLargeError) {
-        return c.json(
-          fail(null, A2A_ERROR_CODES.INVALID_REQUEST, 'request body too large (max 64KB)'),
-          413,
-        )
-      }
-      return c.json(fail(null, A2A_ERROR_CODES.PARSE_ERROR, 'invalid JSON'), 400)
+      return error instanceof BodyTooLargeError
+        ? c.json(fail(null, A2A_ERROR_CODES.INVALID_REQUEST, 'request body too large (max 64KB)'), 413)
+        : c.json(fail(null, A2A_ERROR_CODES.PARSE_ERROR, 'invalid JSON'), 400)
     }
     const parsed = parseEnvelope(raw)
     if ('code' in parsed) {
@@ -181,8 +168,7 @@ async function handleMessage(
   const guard = await guardMessageRequest(c, slug, req, ctx)
   if (guard instanceof Response) return guard
   const { authz, task } = guard
-  if (authz.mppChargeOperation) c.header('Payment-Receipt', authz.mppChargeOperation.receipt)
-  if (authz.paymentRecoveryId) c.header('X-Payment-Operation-Id', authz.paymentRecoveryId)
+  for (const [name, value] of Object.entries(paymentHeaders(authz))) c.header(name, value)
   return executeMessage(c, req, ctx, authz, task)
 }
 
@@ -484,34 +470,4 @@ function requireAtomicTaskStore(taskStore: TaskStore): TaskStore {
     'A2A production task store must implement createIfAbsent, compareAndSet, and compareAndSetExecution',
   )
   return taskStore
-}
-
-async function readJsonBody(request: Request): Promise<unknown> {
-  if (!request.body) return await request.json()
-  const reader = request.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (value) {
-        total += value.byteLength
-        if (total > MAX_A2A_BODY_BYTES) {
-          await reader.cancel().catch(() => undefined)
-          throw new RequestBodyTooLargeError('request body too large')
-        }
-        chunks.push(value)
-      }
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  const body = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    body.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return JSON.parse(new TextDecoder().decode(body)) as unknown
 }

@@ -6,6 +6,7 @@ import {
   type SerializedPaymentOperation,
 } from '../payment-recovery'
 import { recoverPayment } from '../payment-recovery-worker'
+import { logReleaseFailure } from '../request-log'
 import type { SandboxUsageReceipt } from '../types'
 import type { A2AContext } from './context'
 import { TASK_EXECUTION_RECOVERY_METADATA_KEY } from './execution-fence'
@@ -150,11 +151,7 @@ export async function releaseTaskPayment(
     return persistTaskIfCurrent(taskStore, current, clearPaymentRecoveryMarker(clearPaymentReleaseRecord(current)))
   }
 
-  try {
-    await releasePaymentAfterFailure(authz, config, reason, workObserved, usage)
-  } catch (releaseError) {
-    console.error(`[a2a] payment release failed for ${authz.requestId}:`, errorText(releaseError))
-  }
+  await logReleaseFailure(authz, releasePaymentAfterFailure(authz, config, reason, workObserved, usage))
   return clearReconciledPaymentRecoveryMarker(await taskStore.get(task.id) ?? task, ctx)
 }
 
