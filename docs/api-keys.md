@@ -40,14 +40,14 @@ const { reservations } = apiKeyStore                       // SqlApiKeyStore
 const runId = `run:${run.id}`                              // one id per piece of work, never reused
 
 if (!await reservations.reserve(keyId, runId, 800)) {      // the most it may cost, in cents
-  throw new GatewayRefusal(402, 'spending_limit', 'The run does not fit in what is left of this key\'s limit.')
+  throw new GatewayRefusal(402, 'spending_limit', 'This key cannot pay for the run: its limit is used up, or it has expired.')
 }
 await reservations.begin(keyId, runId)                     // just before the work starts
 const costCents = await startRun(run, { maxCostCents: 800 })
 await apiKeyStore.recordUsage(keyId, costCents, runId)     // what it really cost
 ```
 
-`reserve` answers `false` only when spent money, open holds and the new hold together would pass the limit.
+`reserve` answers `false` when spent money, open holds and the new hold together would pass the limit, and when the key has expired or was deleted.
 `recordUsage` replaces the hold with the real cost, so the rest is free for the next request.
 Repeating it with the same id and cost charges once.
 
