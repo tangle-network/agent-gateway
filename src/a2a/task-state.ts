@@ -1,6 +1,7 @@
 import type { Task, TaskStatus, Message } from './types'
 import { clearTaskExecution } from './execution-fence'
-import { hasPendingPaymentRecovery } from './task-recovery'
+import { errorText } from '../error-text'
+import { hasPendingPaymentRecovery, newTaskLease, withTaskMetadata, type TaskLease } from './task-metadata'
 
 export interface TaskStateStore {
   get(id: string): Promise<Task | undefined>
@@ -43,13 +44,48 @@ export async function persistTaskIfCurrent(
   return await taskStore.get(expected.id) ?? expected
 }
 
-export function clearTaskMetadata(task: Task, key: string): Task {
-  if (!task.metadata || !(key in task.metadata)) return task
-  const metadata = { ...task.metadata }
-  delete metadata[key]
-  if (Object.keys(metadata).length > 0) return { ...task, metadata }
-  const { metadata: _metadata, ...withoutMetadata } = task
-  return withoutMetadata
+/** End a task that lost its owner, say why on the task, and tell its webhooks. */
+export async function failTask(
+  deps: { taskStore: TaskStateStore; deliverPush?: (task: Task) => Promise<void> },
+  expected: Task,
+  clean: Task,
+  reasonKey: string,
+  reason: Record<string, unknown>,
+): Promise<Task> {
+  const failed = withTaskMetadata(withStatus(clean, 'failed'), reasonKey, reason)
+  if (!await compareAndSetTask(deps.taskStore, expected, failed)) {
+    return await deps.taskStore.get(expected.id) ?? failed
+  }
+  await deps.deliverPush?.(failed)
+  return failed
+}
+
+/** A step of a task that outlives its request, stored on the task under one metadata key. */
+export interface RecoverableStep {
+  lease: TaskLease
+  recoveryAttempts?: number
+  recoveryError?: string
+}
+
+/** Leave a failed step to the next worker: a fresh lease, one more attempt and the reason. */
+export async function retainForRecovery(
+  taskStore: TaskStateStore,
+  taskId: string,
+  leaseId: string,
+  key: string,
+  read: (task: Task) => RecoverableStep | undefined,
+  error: unknown,
+): Promise<Task | undefined> {
+  const current = await taskStore.get(taskId)
+  const step = current && read(current)
+  if (!current || !step || step.lease.id !== leaseId) return undefined
+  const next = withTaskMetadata(current, key, {
+    ...step,
+    lease: newTaskLease(),
+    recoveryAttempts: (step.recoveryAttempts ?? 0) + 1,
+    recoveryError: errorText(error),
+  })
+  return await compareAndSetTask(taskStore, current, next) ? next : taskStore.get(taskId)
 }
 
 export function withStatus(
@@ -63,7 +99,7 @@ export function withStatus(
     status: { state, timestamp: nowIso(), ...(message ? { message } : {}) },
     ...(artifacts !== undefined ? { artifacts } : {}),
   }
-  return isTerminal(state) || state === 'input-required' ? clearTaskExecution(next) : next
+  return isSettled(state) ? clearTaskExecution(next) : next
 }
 
 export function agentMessage(task: Task, text: string): Message {
@@ -77,16 +113,13 @@ export function agentMessage(task: Task, text: string): Message {
   }
 }
 
-export function asError(error: unknown): Error {
-  return error instanceof Error ? error : new Error(String(error))
+/** Whether a task's status is the last one its caller gets for this message. */
+export function isSettled(state: Task['status']['state']): boolean {
+  return isTerminal(state) || state === 'input-required'
 }
 
 export function nowIso(): string {
   return new Date().toISOString()
-}
-
-export function cryptoRandomId(): string {
-  return crypto.randomUUID().replace(/-/g, '')
 }
 
 function stableMessageDigest(value: string): string {

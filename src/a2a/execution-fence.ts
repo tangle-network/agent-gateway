@@ -1,4 +1,12 @@
 import type { SandboxRunControlRef } from '../types'
+import {
+  clearTaskMetadata,
+  isTaskLease,
+  isText,
+  newTaskLease,
+  withTaskMetadata,
+  type TaskLease,
+} from './task-metadata'
 import type { Task } from './types'
 
 export type { SandboxRunControlRef } from '../types'
@@ -21,12 +29,11 @@ export const TASK_EXECUTION_METADATA_KEY = 'gatewayExecution'
 export const TASK_EXECUTION_RECOVERY_METADATA_KEY = 'gatewayExecutionRecovery'
 
 const TASK_EXECUTION_VERSION = 1 as const
-const TASK_EXECUTION_LEASE_MS = 5 * 60 * 1000
 
 export interface TaskExecutionMarker {
   version: typeof TASK_EXECUTION_VERSION
   requestId: string
-  lease: { id: string; expiresAt: number }
+  lease: TaskLease
   /** Exact sandbox run accepted after the execution fence was claimed. */
   runControlRef?: SandboxRunControlRef
 }
@@ -112,11 +119,6 @@ export function hasExpiredTaskExecution(task: Task, now = Date.now()): boolean {
   return marker !== undefined && marker.lease.expiresAt <= now
 }
 
-/** A working task with an execution key that cannot be trusted. */
-export function hasMalformedTaskExecution(task: Task): boolean {
-  return inspectTaskExecution(task).state === 'malformed'
-}
-
 /** Read the exact detached sandbox identity stored on a task. */
 export function readTaskExecutionReference(task: Task): SandboxRunControlRef | undefined {
   const inspection = inspectTaskExecution(task)
@@ -150,16 +152,10 @@ export async function attachTaskExecutionReference(
       }
       return current
     }
-    const next: Task = {
-      ...current,
-      metadata: {
-        ...(current.metadata ?? {}),
-        [TASK_EXECUTION_METADATA_KEY]: {
-          ...inspection.marker,
-          runControlRef: reference,
-        } satisfies TaskExecutionMarker,
-      },
-    }
+    const next = withTaskMetadata(current, TASK_EXECUTION_METADATA_KEY, {
+      ...inspection.marker,
+      runControlRef: reference,
+    } satisfies TaskExecutionMarker)
     if (store.compareAndSetExecution && await store.compareAndSetExecution(current, next, requestId, now)) return next
   }
   throw new Error(`A2A task '${task.id}' changed while sandbox execution was attached`)
@@ -167,11 +163,7 @@ export async function attachTaskExecutionReference(
 
 /** Remove the marker when the task reaches a terminal or paused state. */
 export function clearTaskExecution(task: Task): Task {
-  if (!task.metadata || !(TASK_EXECUTION_METADATA_KEY in task.metadata)) return task
-  const { [TASK_EXECUTION_METADATA_KEY]: _cleared, ...metadata } = task.metadata
-  if (Object.keys(metadata).length > 0) return { ...task, metadata }
-  const { metadata: _metadata, ...withoutMetadata } = task
-  return withoutMetadata
+  return clearTaskMetadata(task, TASK_EXECUTION_METADATA_KEY)
 }
 
 function withTaskExecution(
@@ -180,18 +172,12 @@ function withTaskExecution(
   now: number,
 ): Task {
   const runControlRef = readTaskExecution(task)?.runControlRef
-  return {
-    ...task,
-    metadata: {
-      ...(task.metadata ?? {}),
-      [TASK_EXECUTION_METADATA_KEY]: {
-        version: TASK_EXECUTION_VERSION,
-        requestId,
-        lease: { id: requestId, expiresAt: now + TASK_EXECUTION_LEASE_MS },
-        ...(runControlRef ? { runControlRef } : {}),
-      } satisfies TaskExecutionMarker,
-    },
-  }
+  return withTaskMetadata(task, TASK_EXECUTION_METADATA_KEY, {
+    version: TASK_EXECUTION_VERSION,
+    requestId,
+    lease: newTaskLease(requestId, now),
+    ...(runControlRef ? { runControlRef } : {}),
+  } satisfies TaskExecutionMarker)
 }
 
 function readTaskExecution(task: Task): TaskExecutionMarker | undefined {
@@ -206,16 +192,7 @@ export function inspectTaskExecution(task: Task): TaskExecutionInspection {
     return { state: 'malformed', reason: 'marker must be an object' }
   }
   const marker = raw as Partial<TaskExecutionMarker>
-  if (
-    marker.version !== TASK_EXECUTION_VERSION ||
-    typeof marker.requestId !== 'string' ||
-    marker.requestId.length === 0 ||
-    !marker.lease ||
-    typeof marker.lease.id !== 'string' ||
-    marker.lease.id.length === 0 ||
-    typeof marker.lease.expiresAt !== 'number' ||
-    !Number.isFinite(marker.lease.expiresAt)
-  ) return { state: 'malformed', reason: 'marker fields are invalid' }
+  if (marker.version !== TASK_EXECUTION_VERSION || !isText(marker.requestId) || !isTaskLease(marker.lease)) return { state: 'malformed', reason: 'marker fields are invalid' }
   if (marker.runControlRef !== undefined && !isRunControlRef(marker.runControlRef)) {
     return { state: 'malformed', reason: 'detached execution reference is incomplete' }
   }
@@ -225,7 +202,5 @@ export function inspectTaskExecution(task: Task): TaskExecutionInspection {
 function isRunControlRef(value: unknown): value is SandboxRunControlRef {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const ref = value as Partial<SandboxRunControlRef>
-  return [ref.environmentId, ref.sessionId, ref.executionId].every(
-    (part) => typeof part === 'string' && part.length > 0,
-  )
+  return [ref.environmentId, ref.sessionId, ref.executionId].every(isText)
 }

@@ -4,11 +4,13 @@
  * malformed bodies at `parseEnvelope` directly.
  */
 
+import type { Context } from 'hono'
 import {
   A2A_ERROR_CODES,
   type JSONRPCErrorResponse,
   type JSONRPCRequest,
   type JSONRPCSuccessResponse,
+  type StreamingEvent,
 } from './types'
 
 export interface EnvelopeError {
@@ -62,4 +64,19 @@ export function fail(
     id,
     error: { code, message, ...(data !== undefined ? { data } : {}) },
   }
+}
+
+/** One server-sent event. Its `id:` line is the cursor a reconnecting client sends back as `params.lastEventId`. */
+export function sseEvent(id: string | number | null, event: StreamingEvent, eventId?: string): string {
+  const cursor = eventId && !/[\r\n]/.test(eventId) ? `id: ${eventId}\n` : ''
+  return `${cursor}data: ${JSON.stringify(ok(id, event))}\n\n`
+}
+
+/** An event stream, with the headers this request already has, such as its payment receipt. */
+export function eventStreamResponse(
+  c: Context,
+  body: string | ReadableStream,
+  headers: Record<string, string>,
+): Response {
+  return c.body(body, 200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', ...headers })
 }

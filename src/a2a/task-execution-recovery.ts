@@ -1,15 +1,22 @@
 import { maximumBillableInputTokens } from '../dispatch'
-import type { GatewayConfig, SandboxPromptResult, SandboxUsageReceipt } from '../types'
+import { errorText } from '../error-text'
+import { recoverPayment } from '../payment-recovery-worker'
+import type { SandboxPromptResult, SandboxUsageReceipt } from '../types'
+import type { A2AContext } from './context'
+import { getTaskExecutionSource } from './detached-sandbox'
 import {
   clearTaskExecution,
   hasActiveTaskExecution,
   hasExpiredTaskExecution,
-  hasMalformedTaskExecution,
   inspectTaskExecution,
   readTaskExecutionReference,
   TASK_EXECUTION_RECOVERY_METADATA_KEY,
 } from './execution-fence'
-import { getTaskExecutionSource } from './detached-sandbox'
+import {
+  readPaymentRecoveryMarker,
+  recoverPaymentMarkerIfNeeded,
+  recoverPaymentReleaseIfNeeded,
+} from './payment-recovery'
 import {
   buildFinalizationRecord,
   isTaskFinalizing,
@@ -17,38 +24,33 @@ import {
   withFinalizationRecord,
 } from './task-finalization'
 import {
-  readPaymentRecoveryMarker,
-} from './payment-recovery'
-import { extractTextFromMessage, responseTextToArtifact } from './translate'
-import { readTaskOrigin, readTaskSubmission } from './task-submission-recovery'
-import type { TaskLifecycle } from './task-lifecycle'
-import type { TaskStore } from './task-store'
+  agentMessage,
+  compareAndSetTask,
+  failTask,
+  isSettled,
+  withStatus,
+} from './task-state'
+import { readTaskOrigin, readTaskSubmission, recoverSubmissionIfNeeded } from './task-submission-recovery'
+import { latestUserText, responseTextToArtifact } from './translate'
 import type { Task } from './types'
-import { agentMessage, compareAndSetTask, isTerminal, withStatus } from './task-state'
 
-export interface TaskExecutionRecoveryDependencies {
-  config: GatewayConfig
-  taskStore: TaskStore
-  createLifecycle: () => TaskLifecycle
-  deliverPush: (task: Task) => Promise<void>
+/** Finish what a request or worker that is gone left open on a stored task. */
+export async function recoverTask(task: Task, ctx: A2AContext, requestedAgentSlug: string): Promise<Task> {
+  let current = await recoverPaymentReleaseIfNeeded(task, ctx)
+  current = await recoverFinalizationIfNeeded(current, ctx, requestedAgentSlug)
+  current = await recoverPaymentMarkerIfNeeded(current, ctx)
+  current = await recoverExpiredExecutionIfNeeded(current, ctx, requestedAgentSlug)
+  return hasActiveTaskExecution(current) ? current : recoverSubmissionIfNeeded(current, ctx)
 }
 
 export async function reconcileTaskExecution(
   task: Task,
-  deps: TaskExecutionRecoveryDependencies,
+  ctx: A2AContext,
   requestedAgentSlug: string,
   allowActive = false,
 ): Promise<Task> {
-  if (
-    isTerminal(task.status.state) ||
-    task.status.state === 'input-required' ||
-    (hasActiveTaskExecution(task) && !allowActive)
-  ) return task
-  const source = await getTaskExecutionSource(
-    task,
-    { config: deps.config, taskStore: deps.taskStore },
-    requestedAgentSlug,
-  )
+  if (isSettled(task.status.state) || (hasActiveTaskExecution(task) && !allowActive)) return task
+  const source = await getTaskExecutionSource(task, ctx, requestedAgentSlug)
   if (!source) return task
   // `result()` blocks until the run is terminal, so reconciliation must never
   // reach it while the sandbox still owns the run — a lapsed lease says the
@@ -58,12 +60,8 @@ export async function reconcileTaskExecution(
   if (result.executionId !== undefined && result.executionId !== source.reference.executionId) {
     throw new Error('A2A task execution result does not match its stored execution')
   }
-  const current = await deps.taskStore.get(task.id) ?? task
-  if (
-    isTerminal(current.status.state) ||
-    current.status.state === 'input-required' ||
-    isTaskFinalizing(current)
-  ) return current
+  const current = await ctx.taskStore.get(task.id) ?? task
+  if (isSettled(current.status.state) || isTaskFinalizing(current)) return current
   if (readTaskExecutionReference(current)?.executionId !== source.reference.executionId) return current
 
   const state = taskStateFromSandboxResult(result)
@@ -75,39 +73,32 @@ export async function reconcileTaskExecution(
       state,
       result.error ? agentMessage(current, result.error) : undefined,
     )
-    if (await compareAndSetTask(deps.taskStore, current, next)) {
-      await deps.deliverPush(next)
+    if (await compareAndSetTask(ctx.taskStore, current, next)) {
+      await ctx.deliverPush(next)
       return next
     }
-    return await deps.taskStore.get(task.id) ?? next
+    return await ctx.taskStore.get(task.id) ?? next
   }
   const receipt = promptResultReceipt(result)
   if (paymentRecoveryId) {
-    if (!deps.config.paymentRecovery) throw new Error('A2A durable payment recovery is unavailable')
-    const recovered = await deps.createLifecycle().payment.recoverDurablePayment(paymentRecoveryId, {
-      force: true,
-      usage: receipt,
-    })
+    if (!ctx.config.paymentRecovery) throw new Error('A2A durable payment recovery is unavailable')
+    const recovered = await recoverPayment(paymentRecoveryId, ctx.config, { force: true, usage: receipt })
     if (recovered?.state !== 'reconciled') return current
   }
 
   const inspection = inspectTaskExecution(current)
   if (inspection.state !== 'valid') return current
-  const agent = await deps.config.resolveAgent(readTaskOrigin(current)?.agentSlug ?? requestedAgentSlug)
+  const agent = await ctx.config.resolveAgent(readTaskOrigin(current)?.agentSlug ?? requestedAgentSlug)
   if (!agent || !agent.enabled) throw new Error('A2A task execution agent is unavailable')
   const submission = readTaskSubmission(current)
   if (!submission || submission.requestId !== inspection.marker.requestId || submission.agentId !== agent.id) {
     throw new Error(`A2A task '${current.id}' execution context is unavailable`)
   }
-  const latestUserMessage = [...(current.history ?? [])]
-    .reverse()
-    .find((message) => message.role === 'user')
-  const extracted = latestUserMessage ? extractTextFromMessage(latestUserMessage) : null
-  const userMessage = extracted && !('error' in extracted) ? extracted.text : '[recovered A2A task]'
-  const maxOutputTokens = deps.config.maxOutputTokens ?? deps.config.defaultOutputTokens ?? 1024
-  const maxReasoningTokens = deps.config.executionBudget?.maxReasoningTokens ?? maxOutputTokens
-  const maxToolTokens = deps.config.executionBudget?.maxToolTokens ?? maxOutputTokens
-  const maxToolCalls = deps.config.executionBudget?.maxToolCalls ?? 8
+  const userMessage = latestUserText(current) ?? '[recovered A2A task]'
+  const maxOutputTokens = ctx.config.maxOutputTokens ?? ctx.config.defaultOutputTokens ?? 1024
+  const maxReasoningTokens = ctx.config.executionBudget?.maxReasoningTokens ?? maxOutputTokens
+  const maxToolTokens = ctx.config.executionBudget?.maxToolTokens ?? maxOutputTokens
+  const maxToolCalls = ctx.config.executionBudget?.maxToolCalls ?? 8
   const maxInputTokens = maximumBillableInputTokens(agent, userMessage)
   const executionBudget = {
     maxInputTokens,
@@ -115,7 +106,7 @@ export async function reconcileTaskExecution(
     maxReasoningTokens,
     maxToolTokens,
     maxToolCalls,
-    maxProviderCostUsd: deps.config.executionBudget?.maxProviderCostUsd ?? (
+    maxProviderCostUsd: ctx.config.executionBudget?.maxProviderCostUsd ?? (
       (maxInputTokens + maxOutputTokens + maxReasoningTokens + maxToolTokens) * agent.pricePerTokenUsd
     ),
   }
@@ -145,15 +136,10 @@ export async function reconcileTaskExecution(
     state === 'input-required' ? 'input-required' : 'completed',
   )
   const finalizingTask = withFinalizationRecord(current, finalization)
-  if (!await compareAndSetTask(deps.taskStore, current, finalizingTask)) {
-    return await deps.taskStore.get(task.id) ?? current
+  if (!await compareAndSetTask(ctx.taskStore, current, finalizingTask)) {
+    return await ctx.taskStore.get(task.id) ?? current
   }
-  return recoverFinalizationIfNeeded(
-    finalizingTask,
-    deps.createLifecycle().finalization,
-    agent.slug,
-    { force: true },
-  )
+  return recoverFinalizationIfNeeded(finalizingTask, ctx, agent.slug, { force: true })
 }
 
 /**
@@ -207,54 +193,32 @@ function promptResultReceipt(result: SandboxPromptResult): SandboxUsageReceipt {
   }
 }
 
-export async function recoverExpiredExecutionIfNeeded(
+async function recoverExpiredExecutionIfNeeded(
   task: Task,
-  deps: TaskExecutionRecoveryDependencies,
+  ctx: A2AContext,
   requestedAgentSlug: string,
 ): Promise<Task> {
-  const malformed = hasMalformedTaskExecution(task)
-  if (
-    task.status.state !== 'working' ||
-    (isTaskFinalizing(task) && !malformed) ||
-    (!malformed && !hasExpiredTaskExecution(task))
-  ) return task
-  if (!malformed) {
+  if (task.status.state !== 'working') return task
+  const inspection = inspectTaskExecution(task)
+  if (inspection.state !== 'malformed') {
+    if (isTaskFinalizing(task) || !hasExpiredTaskExecution(task)) return task
     try {
-      const source = await getTaskExecutionSource(
-        task,
-        { config: deps.config, taskStore: deps.taskStore },
-        requestedAgentSlug,
-      )
+      const source = await getTaskExecutionSource(task, ctx, requestedAgentSlug)
       // The lease lapsed but the sandbox is still working. Failing the task
       // here would abandon a live run; a later poll settles it from its result.
       if (source && await source.isRunning()) return task
-      const reconciled = await reconcileTaskExecution(task, deps, requestedAgentSlug)
+      const reconciled = await reconcileTaskExecution(task, ctx, requestedAgentSlug)
       if (reconciled !== task && (
         reconciled.status.state !== 'working' ||
         !hasExpiredTaskExecution(reconciled)
       )) return reconciled
     } catch (error) {
-      console.error(
-        `[a2a] detached execution reconciliation failed for ${task.id}:`,
-        error instanceof Error ? error.message : String(error),
-      )
+      console.error(`[a2a] detached execution reconciliation failed for ${task.id}:`, errorText(error))
     }
   }
-  const inspection = inspectTaskExecution(task)
-  const failed: Task = {
-    ...withStatus(task, 'failed'),
-    metadata: {
-      ...(clearTaskExecution(task).metadata ?? {}),
-      [TASK_EXECUTION_RECOVERY_METADATA_KEY]: {
-        error: inspection.state === 'malformed'
-          ? `A2A execution marker was malformed: ${inspection.reason}`
-          : 'A2A execution lease expired before a task result was stored',
-      },
-    },
-  }
-  if (await compareAndSetTask(deps.taskStore, task, failed)) {
-    await deps.deliverPush(failed)
-    return failed
-  }
-  return await deps.taskStore.get(task.id) ?? task
+  return failTask(ctx, task, clearTaskExecution(task), TASK_EXECUTION_RECOVERY_METADATA_KEY, {
+    error: inspection.state === 'malformed'
+      ? `A2A execution marker was malformed: ${inspection.reason}`
+      : 'A2A execution lease expired before a task result was stored',
+  })
 }

@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { describe, expect, it } from 'vitest'
 
 import { InMemoryTaskStore, type TaskStore } from '../src/a2a/task-store'
+import type { Task } from '../src/a2a/types'
 import { createAgentGateway } from '../src/middleware'
 import type { MppChargeLifecycle, MppChargeOperation } from '../src/mpp-payment'
 import { MemoryNonceStore } from '../src/nonce-store'
@@ -356,6 +357,56 @@ describe('A2A payment ownership races', () => {
     expect(sandboxStarted).toBe(false)
     expect(operations.get(`x402:${commitment}:82`)?.state).toBe('released')
   })
+
+  it.each(['message/send', 'message/stream'])(
+    'answers %s with the task when another worker cancels it before it starts',
+    async (method) => {
+      class CanceledElsewhereStore extends InMemoryTaskStore {
+        override async compareAndSet(expected: Task, next: Task): Promise<boolean> {
+          if (expected.status.state === 'submitted' && next.status.state === 'working') {
+            await super.compareAndSet(expected, { ...expected, status: { ...next.status, state: 'canceled' } })
+          }
+          return super.compareAndSet(expected, next)
+        }
+      }
+      const operations = new MemoryPaymentOperations()
+      const nonce = method === 'message/send' ? '83' : '84'
+      let runs = 0
+      const app = new Hono()
+      app.route('/v1/agents', createTestGateway({
+        authorizeConsumer: async () => ({ allow: true }),
+        resolveAgent: async () => agent,
+        getSandbox: async () => ({
+          async *streamPrompt() {
+            runs += 1
+            yield { type: 'sandbox.usage', data: { usage: usage() } }
+          },
+        }),
+        recordUsage: async () => undefined,
+        x402: {
+          operatorAddress,
+          chainId: 1,
+          verifySigner: async () => true,
+          paymentProtocolVersion: 2,
+          paymentOperations: operations,
+        },
+        nonceStore: new MemoryNonceStore(),
+        a2a: { taskStore: new CanceledElsewhereStore() },
+      }))
+
+      const response = await app.request('/v1/agents/a2a-races', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Payment-Signature': paymentHeader(nonce) },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { message: message('run') } }),
+      })
+      const body = await response.json() as { result?: Task; error?: unknown }
+
+      expect(body.error).toBeUndefined()
+      expect(body.result?.status.state).toBe('canceled')
+      expect(runs).toBe(0)
+      expect(operations.get(`x402:${commitment}:${nonce}`)?.state).toBe('released')
+    },
+  )
 
   it('allows only one concurrent continuation to claim and settle a task', async () => {
     const taskStore = new InMemoryTaskStore()

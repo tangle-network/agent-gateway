@@ -4,12 +4,10 @@ import type {
   SandboxExecutionBudget,
   SandboxPromptResult,
   SandboxStreamEvent,
-  GatewayConfig,
-  GatewaySandboxContext,
 } from '../types'
 import { dispatchSandboxStreamRich, truncateUtf8 } from '../dispatch-sandbox'
 import { redactSystemPromptFromOutput } from '../filter'
-import { extractTextFromMessage } from './translate'
+import { latestUserText } from './translate'
 import {
   attachTaskExecutionReference,
   claimTaskExecution,
@@ -19,8 +17,7 @@ import {
   type SandboxRunControlRef,
 } from './execution-fence'
 import { readTaskOrigin } from './task-submission-recovery'
-import type { TaskStore } from './task-store'
-import type { TaskExecutionSource } from './task-methods'
+import type { A2AContext } from './context'
 import type { A2ADispatchEvent } from '../dispatch-types'
 import type { Task } from './types'
 
@@ -35,7 +32,6 @@ function hasDetachedSandbox(box: SandboxBox): box is DetachedSandboxBox {
     typeof box.dispatchPrompt === 'function' && typeof box.session === 'function'
 }
 
-/** Stable identity for one task turn. Retries must address the same SDK turn. */
 /**
  * Only a known terminal status releases the run probe. An unrecognized status
  * defers to the next poll, because mistaking a live run for a finished one
@@ -43,27 +39,33 @@ function hasDetachedSandbox(box: SandboxBox): box is DetachedSandboxBox {
  */
 const TERMINAL_RUN_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled'])
 
+/** Stable identity for one task turn. Retries must address the same SDK turn. */
 export function taskExecutionTurnId(task: Task): string {
   return `${task.id}:turn:${task.history?.length ?? 0}`
 }
 
-export interface DetachedTaskSourceDependencies {
-  config: GatewayConfig
-  taskStore: TaskStore
+export interface TaskExecutionSource {
+  reference: SandboxRunControlRef
+  events: (opts?: { since?: string; signal?: AbortSignal }) => AsyncIterable<SandboxStreamEvent>
+  /** True while the sandbox still owns this run. `result()` blocks until it is false. */
+  isRunning: () => Promise<boolean>
+  result: () => Promise<SandboxPromptResult>
+  interrupt: () => Promise<{ cancelled: boolean }>
+  translateText: (value: string) => string
 }
 
 export async function getTaskExecutionSource(
   task: Task,
-  deps: DetachedTaskSourceDependencies,
+  ctx: A2AContext,
   requestedAgentSlug: string,
 ): Promise<TaskExecutionSource | undefined> {
   const origin = readTaskOrigin(task)
-  const agent = await deps.config.resolveAgent(origin?.agentSlug ?? requestedAgentSlug)
+  const agent = await ctx.config.resolveAgent(origin?.agentSlug ?? requestedAgentSlug)
   if (!agent || !agent.enabled) throw new Error('A2A task execution agent is unavailable')
   if (origin && origin.agentId !== agent.id) {
     throw new Error('A2A task execution agent does not match task origin')
   }
-  const box = await deps.config.getSandbox(agent)
+  const box = await ctx.config.getSandbox(agent)
   if (!hasDetachedSandbox(box)) {
     if (readTaskExecutionReference(task) || (
       task.status.state === 'working' && inspectTaskExecution(task).state === 'valid'
@@ -77,23 +79,20 @@ export async function getTaskExecutionSource(
     const marker = inspectTaskExecution(task)
     if (marker.state !== 'valid' || task.status.state !== 'working') return undefined
     if (!hasExpiredTaskExecution(task)) return undefined
-    const latestUserMessage = [...(task.history ?? [])]
-      .reverse()
-      .find((message) => message.role === 'user')
-    const extracted = latestUserMessage ? extractTextFromMessage(latestUserMessage) : null
-    if (!extracted || 'error' in extracted) {
+    const prompt = latestUserText(task)
+    if (prompt === undefined) {
       throw new Error(`A2A task '${task.id}' execution prompt is unavailable`)
     }
-    await claimTaskExecution(deps.taskStore, task, marker.marker.requestId)
-    const dispatched = await box.dispatchPrompt(extracted.text, {
+    await claimTaskExecution(ctx.taskStore, task, marker.marker.requestId)
+    const dispatched = await box.dispatchPrompt(prompt, {
       sessionId: task.id,
       turnId: taskExecutionTurnId(task),
       systemPrompt: agent.systemPrompt,
-      maxOutputTokens: deps.config.defaultOutputTokens ?? 1024,
+      maxOutputTokens: ctx.config.defaultOutputTokens ?? 1024,
     })
     const dispatchedReference = exactReference(box, dispatched, 'retry')
     await attachTaskExecutionReference(
-      deps.taskStore,
+      ctx.taskStore,
       task,
       marker.marker.requestId,
       dispatchedReference,
@@ -106,7 +105,7 @@ export async function getTaskExecutionSource(
   const run = reference
   const session = sessionFor(box, run.sessionId)
   const encoder = new TextEncoder()
-  const maxOutputBytes = (deps.config.defaultOutputTokens ?? 1024) * 4
+  const maxOutputBytes = (ctx.config.defaultOutputTokens ?? 1024) * 4
   return {
     reference,
     events: (options) => session.events({

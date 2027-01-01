@@ -1,40 +1,22 @@
 export class TaskCancellationRegistry {
   private readonly controllers = new Map<string, AbortController>()
-  private readonly finalizing = new Set<string>()
 
-  register(taskId: string): AbortController {
+  register(taskId: string): AbortSignal {
     const controller = new AbortController()
     this.controllers.set(taskId, controller)
-    return controller
+    return controller.signal
   }
 
   clear(taskId: string): void {
     this.controllers.delete(taskId)
-    this.finalizing.delete(taskId)
-  }
-
-  beginFinalization(taskId: string): boolean {
-    const controller = this.controllers.get(taskId)
-    if (!controller || controller.signal.aborted || this.finalizing.has(taskId)) return false
-    this.finalizing.add(taskId)
-    return true
-  }
-
-  isFinalizing(taskId: string): boolean {
-    return this.finalizing.has(taskId)
   }
 
   has(taskId: string): boolean {
-    const controller = this.controllers.get(taskId)
-    return controller !== undefined && !controller.signal.aborted
+    return this.controllers.has(taskId)
   }
 
   cancel(taskId: string): boolean {
-    if (this.finalizing.has(taskId)) return false
-    const controller = this.controllers.get(taskId)
-    if (!controller) return false
-    controller.abort()
-    this.controllers.delete(taskId)
-    return true
+    this.controllers.get(taskId)?.abort()
+    return this.controllers.delete(taskId)
   }
 }

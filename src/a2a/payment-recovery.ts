@@ -1,61 +1,46 @@
-import type { AuthorizedRequest } from '../dispatch'
-import type { PaymentOperations, PaymentOperation } from '../payment-operations'
+import { type AuthorizedRequest, releasePayment, releasePaymentAfterFailure } from '../dispatch'
+import { errorText } from '../error-text'
 import {
   deserializePaymentOperation,
   serializePaymentOperation,
-  type PaymentRecoveryConfig,
-  type PaymentRecoveryRecord,
   type SerializedPaymentOperation,
 } from '../payment-recovery'
+import { recoverPayment } from '../payment-recovery-worker'
 import type { SandboxUsageReceipt } from '../types'
+import type { A2AContext } from './context'
 import { TASK_EXECUTION_RECOVERY_METADATA_KEY } from './execution-fence'
-import type { Task } from './types'
 import {
-  asError,
-  compareAndSetTask,
   clearTaskMetadata,
-  cryptoRandomId,
-  withStatus,
+  isTaskLease,
+  isText,
+  newTaskLease,
+  withTaskMetadata,
+} from './task-metadata'
+import {
+  compareAndSetTask,
+  failTask,
+  persistTaskIfCurrent,
+  retainForRecovery,
+  type RecoverableStep,
   type TaskStateStore,
 } from './task-state'
+import type { Task } from './types'
 
 const PAYMENT_RELEASE_METADATA_KEY = 'gatewayPaymentRelease'
 const PAYMENT_RECOVERY_METADATA_KEY = 'gatewayPaymentRecovery'
-const PAYMENT_RELEASE_LEASE_MS = 5 * 60 * 1000
 
 interface TaskPaymentRecoveryMarker {
   version: 1
   id: string
 }
 
-interface PaymentReleaseRecord {
+interface PaymentReleaseRecord extends RecoverableStep {
   version: 1
-  lease: { id: string; expiresAt: number }
   agentSlug: string
   requestId: string
   operationId: string
   paymentOperation: SerializedPaymentOperation
   reason: string
-  recoveryAttempts?: number
-  recoveryError?: string
-}
-
-export interface PaymentRecoveryDependencies {
-  taskStore: TaskStateStore
-  paymentOperations?: PaymentOperations
-  paymentRecovery?: PaymentRecoveryConfig
-  releasePayment: (authz: AuthorizedRequest, reason: string) => Promise<void>
-  releasePaymentAfterFailure: (
-    authz: AuthorizedRequest,
-    reason: string,
-    workObserved: boolean,
-    usage?: SandboxUsageReceipt,
-  ) => Promise<void>
-  recoverDurablePayment: (
-    recoveryId: string,
-    options?: { force?: boolean; usage?: SandboxUsageReceipt },
-  ) => Promise<PaymentRecoveryRecord | undefined>
-  deliverPush: (task: Task) => Promise<void>
 }
 
 export async function attachPaymentRecoveryMarker(
@@ -110,10 +95,7 @@ export function readPaymentRecoveryMarker(task: Task): TaskPaymentRecoveryMarker
   const raw = task.metadata?.[PAYMENT_RECOVERY_METADATA_KEY]
   if (!raw || typeof raw !== 'object') return undefined
   const marker = raw as Partial<TaskPaymentRecoveryMarker>
-  if (marker.version !== 1 || typeof marker.id !== 'string' || marker.id.length === 0) {
-    return undefined
-  }
-  return marker as TaskPaymentRecoveryMarker
+  return marker.version === 1 && isText(marker.id) ? marker as TaskPaymentRecoveryMarker : undefined
 }
 
 export function clearPaymentRecoveryMarker(task: Task): Task {
@@ -127,67 +109,60 @@ export function hasPaymentReleaseRecovery(task: Task): boolean {
 export async function releaseTaskPayment(
   authz: AuthorizedRequest,
   task: Task,
-  deps: PaymentRecoveryDependencies,
+  ctx: A2AContext,
   reason: string,
   workObserved: boolean,
   usage?: SandboxUsageReceipt,
 ): Promise<Task> {
+  const { config, taskStore } = ctx
   if (
     !workObserved &&
     !authz.paymentRecoveryId &&
     authz.paymentOperation &&
-    deps.paymentOperations
+    config.x402.paymentOperations
   ) {
     let marked: Task
     try {
-      marked = await beginPaymentReleaseRecovery(deps.taskStore, task, authz, reason) ?? task
+      marked = await beginPaymentReleaseRecovery(taskStore, task, {
+        version: 1,
+        lease: newTaskLease(),
+        agentSlug: authz.agent.slug,
+        requestId: authz.requestId,
+        operationId: authz.paymentOperation.operationId,
+        paymentOperation: serializePaymentOperation({ ...authz.paymentOperation, state: 'releasing' }),
+        reason,
+      })
     } catch (error) {
-      console.error(
-        '[a2a] failed to persist payment release recovery for ' + authz.requestId + ':',
-        error instanceof Error ? error.message : String(error),
-      )
-      return await deps.taskStore.get(task.id) ?? task
+      console.error(`[a2a] failed to persist payment release recovery for ${authz.requestId}:`, errorText(error))
+      return await taskStore.get(task.id) ?? task
     }
     const record = readPaymentReleaseRecord(marked)
     if (!record) return marked
     try {
-      await deps.releasePayment(authz, reason)
+      await releasePayment(authz, config, reason)
     } catch (releaseError) {
-      const retained = await retainPaymentReleaseForRecovery(
-        deps.taskStore,
-        task.id,
-        record.lease.id,
-        asError(releaseError),
-      )
-      console.error(
-        '[a2a] payment release retained for ' + authz.requestId + ':',
-        releaseError instanceof Error ? releaseError.message : String(releaseError),
-      )
+      const retained = await retainPaymentRelease(taskStore, task.id, record.lease.id, releaseError)
+      console.error(`[a2a] payment release retained for ${authz.requestId}:`, errorText(releaseError))
       return retained ?? marked
     }
-    return clearPaymentReleaseRecovery(deps.taskStore, marked, record.lease.id)
+    const current = await taskStore.get(marked.id) ?? marked
+    if (readPaymentReleaseRecord(current)?.lease.id !== record.lease.id) return current
+    return persistTaskIfCurrent(taskStore, current, clearPaymentRecoveryMarker(clearPaymentReleaseRecord(current)))
   }
 
   try {
-    await deps.releasePaymentAfterFailure(authz, reason, workObserved, usage)
+    await releasePaymentAfterFailure(authz, config, reason, workObserved, usage)
   } catch (releaseError) {
-    console.error(
-      `[a2a] payment release failed for ${authz.requestId}:`,
-      releaseError instanceof Error ? releaseError.message : String(releaseError),
-    )
+    console.error(`[a2a] payment release failed for ${authz.requestId}:`, errorText(releaseError))
   }
-  const current = await deps.taskStore.get(task.id) ?? task
-  return clearReconciledPaymentRecoveryMarker(current, deps)
+  return clearReconciledPaymentRecoveryMarker(await taskStore.get(task.id) ?? task, ctx)
 }
 
 async function beginPaymentReleaseRecovery(
   taskStore: TaskStateStore,
   task: Task,
-  authz: AuthorizedRequest,
-  reason: string,
-): Promise<Task | undefined> {
-  const record = buildPaymentReleaseRecord(authz, reason)
-  if (!record) return undefined
+  record: PaymentReleaseRecord,
+): Promise<Task> {
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const current = await taskStore.get(task.id) ?? task
     const existing = readPaymentReleaseRecord(current)
@@ -197,168 +172,91 @@ async function beginPaymentReleaseRecovery(
       }
       return current
     }
-    const next = withPaymentReleaseRecord(current, record)
+    const next = withTaskMetadata(current, PAYMENT_RELEASE_METADATA_KEY, record)
     if (await compareAndSetTask(taskStore, current, next)) return next
   }
   throw new Error('A2A task changed before payment release recovery was stored')
 }
 
-async function retainPaymentReleaseForRecovery(
-  taskStore: TaskStateStore,
-  taskId: string,
-  leaseId: string,
-  error: Error,
-): Promise<Task | undefined> {
-  const current = await taskStore.get(taskId)
-  if (!current) return undefined
-  const record = readPaymentReleaseRecord(current)
-  if (!record || record.lease.id !== leaseId) return undefined
-  const retry: PaymentReleaseRecord = {
-    ...record,
-    lease: { id: cryptoRandomId(), expiresAt: Date.now() + PAYMENT_RELEASE_LEASE_MS },
-    recoveryAttempts: (record.recoveryAttempts ?? 0) + 1,
-    recoveryError: error.message,
-  }
-  const next = withPaymentReleaseRecord(current, retry)
-  if (await compareAndSetTask(taskStore, current, next)) return next
-  return await taskStore.get(taskId)
-}
-
-async function clearPaymentReleaseRecovery(
-  taskStore: TaskStateStore,
-  task: Task,
-  leaseId: string,
-): Promise<Task> {
-  const current = await taskStore.get(task.id) ?? task
-  const record = readPaymentReleaseRecord(current)
-  if (!record || record.lease.id !== leaseId) return current
-  const cleared = clearPaymentRecoveryMarker(clearPaymentReleaseRecord(current))
-  if (await compareAndSetTask(taskStore, current, cleared)) return cleared
-  return await taskStore.get(task.id) ?? cleared
-}
-
-export async function recoverPaymentReleaseIfNeeded(
-  task: Task,
-  deps: PaymentRecoveryDependencies,
-): Promise<Task> {
-  const raw = task.metadata?.[PAYMENT_RELEASE_METADATA_KEY]
-  if (raw === undefined) return task
+export async function recoverPaymentReleaseIfNeeded(task: Task, ctx: A2AContext): Promise<Task> {
+  if (!hasPaymentReleaseRecovery(task)) return task
+  const { config, taskStore } = ctx
   const record = readPaymentReleaseRecord(task)
   if (!record) {
-    return expirePaymentRelease(
-      task,
-      deps,
-      new Error('A2A payment release recovery record is missing'),
-    )
+    return failTask(ctx, task, clearPaymentReleaseRecord(task), 'gatewayPaymentReleaseRecovery', {
+      error: 'A2A payment release recovery record is missing',
+    })
   }
   if (record.lease.expiresAt > Date.now()) return task
 
-  const renewed: PaymentReleaseRecord = {
-    ...record,
-    lease: { id: cryptoRandomId(), expiresAt: Date.now() + PAYMENT_RELEASE_LEASE_MS },
-  }
-  const leasedTask = withPaymentReleaseRecord(task, renewed)
-  if (!await compareAndSetTask(deps.taskStore, task, leasedTask)) {
-    return await deps.taskStore.get(task.id) ?? task
-  }
+  const renewed: PaymentReleaseRecord = { ...record, lease: newTaskLease() }
+  const leasedTask = withTaskMetadata(task, PAYMENT_RELEASE_METADATA_KEY, renewed)
+  if (!await compareAndSetTask(taskStore, task, leasedTask)) return await taskStore.get(task.id) ?? task
 
   try {
-    if (!deps.paymentOperations) {
+    if (!config.x402.paymentOperations) {
       throw new Error('A2A payment release recovery is not configured')
     }
     const operation = deserializePaymentOperation(renewed.paymentOperation)
-    await deps.paymentOperations.releasePayment(operation, renewed.reason)
-    if (deps.paymentRecovery) {
-      const recovered = await deps.recoverDurablePayment(renewed.operationId, { force: true })
+    await config.x402.paymentOperations.releasePayment(operation, renewed.reason)
+    if (config.paymentRecovery) {
+      const recovered = await recoverPayment(renewed.operationId, config, { force: true })
       if (recovered && recovered.state !== 'reconciled') {
         throw new Error('durable payment release is still pending')
       }
     }
-    const recovered = clearPaymentReleaseRecord(leasedTask)
-    if (!await compareAndSetTask(deps.taskStore, leasedTask, recovered)) {
-      return await deps.taskStore.get(task.id) ?? recovered
-    }
-    return recovered
+    return await persistTaskIfCurrent(taskStore, leasedTask, clearPaymentReleaseRecord(leasedTask))
   } catch (error) {
-    const recoveryError = asError(error)
-    const retained = await retainPaymentReleaseForRecovery(
-      deps.taskStore,
-      task.id,
-      renewed.lease.id,
-      recoveryError,
-    )
-    console.error(
-      '[a2a] payment release recovery failed for ' + task.id + ':',
-      recoveryError.message,
-    )
+    const retained = await retainPaymentRelease(taskStore, task.id, renewed.lease.id, error)
+    console.error(`[a2a] payment release recovery failed for ${task.id}:`, errorText(error))
     return retained ?? leasedTask
   }
 }
 
-export async function recoverPaymentMarkerIfNeeded(
-  task: Task,
-  deps: PaymentRecoveryDependencies,
-): Promise<Task> {
+export async function recoverPaymentMarkerIfNeeded(task: Task, ctx: A2AContext): Promise<Task> {
   const marker = readPaymentRecoveryMarker(task)
-  if (!marker || !deps.paymentRecovery) return task
+  if (!marker || !ctx.config.paymentRecovery) return task
   try {
-    const record = await deps.recoverDurablePayment(marker.id)
-    if (record?.state !== 'reconciled') return task
-    return clearReconciledPaymentRecoveryMarker(task, deps)
+    const record = await recoverPayment(marker.id, ctx.config)
+    return record?.state === 'reconciled' ? await clearReconciledPaymentRecoveryMarker(task, ctx) : task
   } catch (error) {
-    console.error(
-      `[a2a] durable payment recovery failed for ${task.id}:`,
-      error instanceof Error ? error.message : String(error),
-    )
+    console.error(`[a2a] durable payment recovery failed for ${task.id}:`, errorText(error))
     return task
   }
 }
 
-async function clearReconciledPaymentRecoveryMarker(
-  task: Task,
-  deps: PaymentRecoveryDependencies,
-): Promise<Task> {
+async function clearReconciledPaymentRecoveryMarker(task: Task, ctx: A2AContext): Promise<Task> {
   const marker = readPaymentRecoveryMarker(task)
-  if (!marker || !deps.paymentRecovery) return task
-  const record = await deps.paymentRecovery.store.get(marker.id)
-  if (record?.state !== 'reconciled') return task
+  const recovery = ctx.config.paymentRecovery
+  if (!marker || !recovery) return task
+  if ((await recovery.store.get(marker.id))?.state !== 'reconciled') return task
   const cleared = clearPaymentRecoveryMarker(task)
   if (cleared.status.state === 'working' || cleared.status.state === 'submitted') {
-    const failed: Task = {
-      ...withStatus(cleared, 'failed'),
-      metadata: {
-        ...(cleared.metadata ?? {}),
-        [TASK_EXECUTION_RECOVERY_METADATA_KEY]: {
-          error: 'payment recovery completed without a task result',
-        },
-      },
-    }
-    if (await compareAndSetTask(deps.taskStore, task, failed)) return failed
-    return await deps.taskStore.get(task.id) ?? failed
+    return failTask({ taskStore: ctx.taskStore }, task, cleared, TASK_EXECUTION_RECOVERY_METADATA_KEY, {
+      error: 'payment recovery completed without a task result',
+    })
   }
-  if (await compareAndSetTask(deps.taskStore, task, cleared)) return cleared
-  return await deps.taskStore.get(task.id) ?? cleared
+  return persistTaskIfCurrent(ctx.taskStore, task, cleared)
 }
 
 function withPaymentRecoveryMarker(task: Task, recoveryId: string): Task {
-  return {
-    ...task,
-    metadata: {
-      ...(task.metadata ?? {}),
-      [PAYMENT_RECOVERY_METADATA_KEY]: { version: 1, id: recoveryId },
-    },
-  }
-}
-
-function withPaymentReleaseRecord(task: Task, record: PaymentReleaseRecord): Task {
-  return {
-    ...task,
-    metadata: { ...(task.metadata ?? {}), [PAYMENT_RELEASE_METADATA_KEY]: record },
-  }
+  return withTaskMetadata(task, PAYMENT_RECOVERY_METADATA_KEY, {
+    version: 1,
+    id: recoveryId,
+  } satisfies TaskPaymentRecoveryMarker)
 }
 
 function clearPaymentReleaseRecord(task: Task): Task {
   return clearTaskMetadata(task, PAYMENT_RELEASE_METADATA_KEY)
+}
+
+function retainPaymentRelease(
+  taskStore: TaskStateStore,
+  taskId: string,
+  leaseId: string,
+  error: unknown,
+): Promise<Task | undefined> {
+  return retainForRecovery(taskStore, taskId, leaseId, PAYMENT_RELEASE_METADATA_KEY, readPaymentReleaseRecord, error)
 }
 
 function readPaymentReleaseRecord(task: Task): PaymentReleaseRecord | undefined {
@@ -367,66 +265,17 @@ function readPaymentReleaseRecord(task: Task): PaymentReleaseRecord | undefined 
   const record = raw as Partial<PaymentReleaseRecord>
   if (
     record.version !== 1 ||
-    !record.lease ||
-    typeof record.lease.id !== 'string' ||
-    record.lease.id.length === 0 ||
-    typeof record.lease.expiresAt !== 'number' ||
-    !Number.isFinite(record.lease.expiresAt) ||
-    typeof record.agentSlug !== 'string' ||
-    record.agentSlug.length === 0 ||
-    typeof record.requestId !== 'string' ||
-    record.requestId.length === 0 ||
-    typeof record.operationId !== 'string' ||
-    record.operationId.length === 0 ||
-    !record.paymentOperation ||
-    typeof record.paymentOperation !== 'object' ||
+    !isTaskLease(record.lease) ||
+    !isText(record.agentSlug) ||
+    !isText(record.requestId) ||
+    !isText(record.operationId) ||
+    record.paymentOperation?.operationId !== record.operationId ||
     typeof record.reason !== 'string'
-  ) {
-    return undefined
-  }
-  if (record.paymentOperation.operationId !== record.operationId) return undefined
+  ) return undefined
   try {
     deserializePaymentOperation(record.paymentOperation)
   } catch {
     return undefined
   }
   return record as PaymentReleaseRecord
-}
-
-function buildPaymentReleaseRecord(
-  authz: AuthorizedRequest,
-  reason: string,
-): PaymentReleaseRecord | undefined {
-  const operation = authz.paymentOperation
-  if (!operation) return undefined
-  return {
-    version: 1,
-    lease: { id: cryptoRandomId(), expiresAt: Date.now() + PAYMENT_RELEASE_LEASE_MS },
-    agentSlug: authz.agent.slug,
-    requestId: authz.requestId,
-    operationId: operation.operationId,
-    paymentOperation: serializePaymentOperation({ ...operation, state: 'releasing' }),
-    reason,
-  }
-}
-
-async function expirePaymentRelease(
-  task: Task,
-  deps: PaymentRecoveryDependencies,
-  error: Error,
-): Promise<Task> {
-  const cleanTask = clearPaymentReleaseRecord(task)
-  const terminalTask = withStatus(cleanTask, 'failed')
-  const failed: Task = {
-    ...terminalTask,
-    metadata: {
-      ...(terminalTask.metadata ?? {}),
-      gatewayPaymentReleaseRecovery: { error: error.message },
-    },
-  }
-  if (await compareAndSetTask(deps.taskStore, task, failed)) {
-    await deps.deliverPush(failed)
-    return failed
-  }
-  return await deps.taskStore.get(task.id) ?? failed
 }
