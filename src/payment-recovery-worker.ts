@@ -3,11 +3,14 @@ import {
   releasePayment,
   settleAndRecord,
 } from './dispatch'
+import { errorText } from './error-text'
 import { assertMppChargeOperation } from './mpp-payment'
 import {
   deserializePaymentOperation,
   PaymentRecoveryFenceError,
+  reconciledRecovery,
   recoveryTiming,
+  sameRecoveryUsage,
   updateOwnedPaymentRecovery,
   type PaymentRecoveryRecord,
 } from './payment-recovery'
@@ -83,10 +86,11 @@ export async function recoverPayment(
   if (!options.force && current.nextAttemptAt > scanNow) return current
   const now = options.now ?? recoveryNow(options)
 
+  const leaseId = globalThis.crypto.randomUUID()
   const leased = await acquireLease(
     current.id,
     config,
-    options.workerId ? `${options.workerId}:${randomId()}` : randomId(),
+    options.workerId ? `${options.workerId}:${leaseId}` : leaseId,
     now,
   )
   if (!leased) return recovery.store.get(recoveryId)
@@ -98,7 +102,7 @@ export async function recoverPayment(
       : leased
     await reconcileLeased(ready, config, now)
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
+    const message = errorText(error)
     const failedAt = options.now ?? recoveryNow(options)
     try {
       await updateOwnedPaymentRecovery(recovery.store, recoveryId, fenceId, (record) => ({
@@ -131,25 +135,9 @@ async function reconcileLeased(
   if (record.state === 'reconciled') return
 
   if (record.state === 'claiming') {
-    if (record.payment.kind === 'x402') {
-      if (!config.x402.paymentOperations) {
-        throw new Error('x402 payment recovery is not configured')
-      }
-      const recovered = await config.x402.paymentOperations.reclaimPayment(record.payment.operationId)
-      if (recovered.state === 'not-found') {
-        if (recovered.operationId !== record.payment.operationId) {
-          throw new Error('x402 recovery operation id mismatch')
-        }
-        await completeRecord(record, config, now)
-        return
-      }
-      if (recovered.state !== 'released' && recovered.state !== 'reclaimed') {
-        throw new Error(`ambiguous x402 claim recovered in state ${recovered.state}`)
-      }
-      await completeRecord(record, config, now)
-      return
-    }
-    throw new Error('MPP charge confirmation remains unresolved')
+    if (record.payment.kind !== 'x402') throw new Error('MPP charge confirmation remains unresolved')
+    await reclaimUnknownOperation(record, config, now)
+    return
   }
 
   if (record.state === 'claimed' && !record.workStarted) {
@@ -169,17 +157,11 @@ async function reconcileLeased(
     (record.state === 'claimed' && record.workStarted)
   ) {
     if (!record.usage && record.fallbackAt !== undefined && record.fallbackAt > now) {
-      await updateOwnedPaymentRecovery(
-        config.paymentRecovery!.store,
-        record.id,
-        requireFence(record),
-        (current) => ({
-          ...current,
-          lease: undefined,
-          nextAttemptAt: record.fallbackAt!,
-        }),
-        now,
-      )
+      await updateLeased(record, config, (current) => ({
+        ...current,
+        lease: undefined,
+        nextAttemptAt: record.fallbackAt!,
+      }), now)
       return
     }
     await settleRecoveredPayment(record, config)
@@ -207,8 +189,7 @@ async function recoverUnknownMppCharge(
       throw new Error('MPP recovery operation id mismatch')
     }
     if (result.state === 'not-found') {
-      await completeRecord(record, config, now)
-      return requireRecord(record.id, config)
+      return updateLeased(record, config, (current) => reconciledRecovery(current, now), now)
     }
     throw new Error('MPP charge confirmation is still pending')
   }
@@ -222,26 +203,15 @@ async function recoverUnknownMppCharge(
     ['confirmed', 'releasing', 'released'],
     false,
   )
-  return updateOwnedPaymentRecovery(
-    config.paymentRecovery!.store,
-    record.id,
-    requireFence(record),
-    (current) => ({
+  return updateLeased(record, config, (current) => {
+    const next: PaymentRecoveryRecord = {
       ...current,
-      state: result.state === 'released'
-        ? 'reconciled'
-        : result.state === 'releasing'
-          ? 'releasing'
-          : current.workStarted
-            ? 'executing'
-            : 'claimed',
       payment: { kind: 'mpp-charge', method, operationId, operation: result },
-      ...(result.state === 'released'
-        ? { reconciledAt: now, nextAttemptAt: Number.MAX_SAFE_INTEGER, lease: undefined }
-        : {}),
-    }),
-    now,
-  )
+    }
+    if (result.state === 'released') return reconciledRecovery(next, now)
+    if (result.state === 'releasing') return { ...next, state: 'releasing' }
+    return { ...next, state: current.workStarted ? 'executing' : 'claimed' }
+  }, now)
 }
 
 async function releaseRecoveredPayment(
@@ -250,55 +220,55 @@ async function releaseRecoveredPayment(
   reason: string,
   now: number,
 ): Promise<void> {
-  const authz = authorizedRequest(record)
-  if (record.payment.kind === 'x402') {
-    if (!record.payment.operation) {
-      if (!config.x402.paymentOperations) throw new Error('x402 payment recovery is not configured')
-      const recovered = await config.x402.paymentOperations.reclaimPayment(record.payment.operationId)
-      if (recovered.state === 'not-found') {
-        if (recovered.operationId !== record.payment.operationId) {
-          throw new Error('x402 recovery operation id mismatch')
-        }
-        await completeRecord(record, config, now)
-        return
-      }
-      if (recovered.state !== 'released' && recovered.state !== 'reclaimed') {
-        throw new Error(`x402 release recovered in state ${recovered.state}`)
-      }
-      await completeRecord(record, config, now)
-      return
-    }
-    authz.paymentOperation = deserializePaymentOperation(record.payment.operation)
-    authz.paymentOperationAcquired = true
-  } else {
-    if (!record.payment.operation) throw new Error('MPP release operation is missing')
-    authz.mppChargeOperation = record.payment.operation
+  if (record.payment.kind === 'x402' && !record.payment.operation) {
+    await reclaimUnknownOperation(record, config, now)
+    return
   }
-  await releasePayment(authz, config, reason)
+  await releasePayment(ownedRequest(record), config, reason)
+}
+
+/** Close a row whose claim or release lost its acknowledgement, once the provider says the funds are free. */
+async function reclaimUnknownOperation(
+  record: PaymentRecoveryRecord,
+  config: GatewayConfig,
+  now: number,
+): Promise<void> {
+  if (!config.x402.paymentOperations) throw new Error('x402 payment recovery is not configured')
+  const recovered = await config.x402.paymentOperations.reclaimPayment(record.payment.operationId)
+  if (recovered.state === 'not-found') {
+    if (recovered.operationId !== record.payment.operationId) {
+      throw new Error('x402 recovery operation id mismatch')
+    }
+  } else if (recovered.state !== 'released' && recovered.state !== 'reclaimed') {
+    throw new Error(`x402 payment recovered in state ${recovered.state}`)
+  }
+  await updateLeased(record, config, (current) => reconciledRecovery(current, now), now)
+}
+
+/** The request a row stands for, with the payment operation it owns. */
+function ownedRequest(record: PaymentRecoveryRecord): AuthorizedRequest {
+  const authz = authorizedRequest(record)
+  if (!record.payment.operation) throw new Error(`${record.payment.kind} payment operation is missing`)
+  return record.payment.kind === 'x402'
+    ? {
+        ...authz,
+        paymentOperation: deserializePaymentOperation(record.payment.operation),
+        paymentOperationAcquired: true,
+      }
+    : { ...authz, mppChargeOperation: record.payment.operation }
 }
 
 async function settleRecoveredPayment(
   record: PaymentRecoveryRecord,
   config: GatewayConfig,
 ): Promise<void> {
-  const authz = authorizedRequest(record)
-  if (record.payment.kind === 'x402') {
-    if (!record.payment.operation) throw new Error('x402 settlement operation is missing')
-    authz.paymentOperation = deserializePaymentOperation(record.payment.operation)
-    authz.paymentOperationAcquired = true
-  } else {
-    if (!record.payment.operation) throw new Error('MPP settlement operation is missing')
-    authz.mppChargeOperation = record.payment.operation
-  }
-
   const fallback = record.settlementBasis === 'quoted-ceiling' || !record.usage
   const usage = record.usage ?? quotedCeilingUsage(record)
   const settlementBasis = fallback
     ? 'quoted-ceiling'
     : record.settlementBasis ?? 'usage-receipt'
   await settleAndRecord(
-    recoveryAgent(record),
-    authz,
+    ownedRequest(record),
     usage,
     config,
     config.observer,
@@ -397,35 +367,14 @@ async function acquireLease(
   throw new Error(`payment recovery record ${id} changed too many times`)
 }
 
-async function completeRecord(
+/** Write a row that this worker still holds the lease of. */
+function updateLeased(
   record: PaymentRecoveryRecord,
   config: GatewayConfig,
+  update: (current: PaymentRecoveryRecord) => PaymentRecoveryRecord,
   now: number,
-): Promise<void> {
-  await updateOwnedPaymentRecovery(
-    config.paymentRecovery!.store,
-    record.id,
-    requireFence(record),
-    (current) => ({
-      ...current,
-      state: 'reconciled',
-      lease: undefined,
-      lastError: undefined,
-      nextAttemptAt: Number.MAX_SAFE_INTEGER,
-      reconciledAt: now,
-    }),
-    now,
-  )
-}
-
-async function requireRecord(id: string, config: GatewayConfig): Promise<PaymentRecoveryRecord> {
-  const record = await config.paymentRecovery!.store.get(id)
-  if (!record) throw new Error(`payment recovery record ${id} was not found`)
-  return record
-}
-
-function randomId(): string {
-  return globalThis.crypto.randomUUID()
+): Promise<PaymentRecoveryRecord> {
+  return updateOwnedPaymentRecovery(config.paymentRecovery!.store, record.id, requireFence(record), update, now)
 }
 
 function requireFence(record: PaymentRecoveryRecord): string {
@@ -440,25 +389,19 @@ async function persistRecoveredUsage(
   now: number,
 ): Promise<PaymentRecoveryRecord> {
   assertRecoveryUsage(usage, record.attribution.tokenAccounting ?? 'additive')
-  return updateOwnedPaymentRecovery(
-    config.paymentRecovery!.store,
-    record.id,
-    requireFence(record),
-    (current) => {
-      if (current.usage && !sameUsage(current.usage, usage)) {
-        throw new Error('payment recovery receipt does not match persisted usage')
-      }
-      return {
-        ...current,
-        state: 'settling',
-        workStarted: true,
-        usage,
-        settlementBasis: 'usage-receipt',
-        nextAttemptAt: now,
-      }
-    },
-    now,
-  )
+  return updateLeased(record, config, (current) => {
+    if (current.usage && !sameRecoveryUsage(current.usage, usage)) {
+      throw new Error('payment recovery receipt does not match persisted usage')
+    }
+    return {
+      ...current,
+      state: 'settling',
+      workStarted: true,
+      usage,
+      settlementBasis: 'usage-receipt',
+      nextAttemptAt: now,
+    }
+  }, now)
 }
 
 function assertRecoveryUsage(usage: SandboxUsageReceipt, tokenAccounting: 'inclusive' | 'additive'): void {
@@ -480,14 +423,4 @@ function assertRecoveryUsage(usage: SandboxUsageReceipt, tokenAccounting: 'inclu
   if (usage.budgetEnforced !== true) {
     throw new Error('payment recovery receipt must confirm budget enforcement')
   }
-}
-
-function sameUsage(left: SandboxUsageReceipt, right: SandboxUsageReceipt): boolean {
-  return left.inputTokens === right.inputTokens &&
-    left.outputTokens === right.outputTokens &&
-    left.reasoningTokens === right.reasoningTokens &&
-    left.toolTokens === right.toolTokens &&
-    left.toolCallCount === right.toolCallCount &&
-    left.providerCostUsd === right.providerCostUsd &&
-    left.budgetEnforced === right.budgetEnforced
 }

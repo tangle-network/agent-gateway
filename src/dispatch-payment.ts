@@ -8,13 +8,15 @@ import {
   ApiKeyRequestClaimUnavailableError,
   ApiKeyRequestLimitExceededError,
 } from './api-keys'
-import { claimStoredNonce, nonceTtlSeconds, type NonceStore } from './nonce-store'
+import { errorText } from './error-text'
+import { claimStoredNonce, nonceTtlSeconds } from './nonce-store'
 import {
   paymentNonceKey,
   type PaymentOperation,
   type PaymentOperationRecoveryResult,
 } from './payment-operations'
 import { recoveryTiming, updateOwnedPaymentRecovery } from './payment-recovery'
+import { logReleaseFailure, requestContext } from './request-log'
 import type {
   AuthorizedRequest,
   GatewayState,
@@ -31,7 +33,7 @@ import {
   relinquishPaymentRecovery,
   requirePaymentRecoveryFence,
 } from './dispatch-payment-recovery'
-import type { GatewayConfig } from './types'
+import type { GatewayConfig, SandboxUsageReceipt } from './types'
 
 /** Claim payment ownership after every request guard has accepted the call. */
 export async function claimPayment(
@@ -88,176 +90,14 @@ export async function claimPayment(
       )
     }
   } else if (authz.paymentMethod === 'x402' && authz.paymentPayload) {
-    const context = paymentAuthorizationContext(authz)
-    if (config.x402.paymentProtocolVersion === 2) {
-      await preparePaymentRecovery(authz, config, {
-        kind: 'x402',
-        operationId: `x402:${paymentNonceKey(authz.paymentPayload)}`,
-      }, hooks)
-    }
-    let operation: PaymentOperation | undefined
-    if (config.x402.authorizePayment) {
-      if (config.x402.paymentProtocolVersion !== 2 && !config.x402.demoMode) {
-        throw new Error(
-          'production x402 version 1 cannot use authorizePayment; ' +
-            'use paymentProtocolVersion: 2 with paymentOperations',
-        )
-      }
-      // Version 1 has no durable operation to release if another request wins
-      // the shared nonce while this callback is still running. This callback
-      // remains only for explicit demo-mode compatibility; production callers
-      // must use the durable version 2 operation lifecycle.
-      const legacyClaimed = config.x402.paymentProtocolVersion !== 2 && authz.paymentNonceKey
-        ? await claimPaymentNonce(state.nonceStore, authz.paymentNonceKey, authz.paymentPayload)
-        : undefined
-      if (legacyClaimed === false) throw new Error('payment nonce was already consumed')
-      const result = await config.x402.authorizePayment(authz.paymentPayload, context)
-      if (!result) throw new Error('payment authorization was rejected')
-      if (typeof result !== 'boolean') {
-        operation = result
-      }
-      else if (config.x402.paymentProtocolVersion === 2) {
-        throw new Error('version 2 payment authorization did not return an operation')
-      } else if (authz.paymentNonceKey && legacyClaimed === undefined) {
-        const claimed = await claimPaymentNonce(state.nonceStore, authz.paymentNonceKey, authz.paymentPayload)
-        if (!claimed) throw new Error('payment nonce was already consumed')
-      }
-    } else if (config.x402.paymentOperations) {
-      operation = await config.x402.paymentOperations.claimPayment(authz.paymentPayload, context)
-    } else if (authz.paymentNonceKey) {
-      const claimed = await claimPaymentNonce(state.nonceStore, authz.paymentNonceKey, authz.paymentPayload)
-      if (!claimed) throw new Error('payment nonce was already consumed')
-    }
-    if (operation && operation.protocolVersion !== 2) {
-      throw new Error('payment operation protocol version mismatch')
-    }
-    if (
-      operation &&
-      config.x402.paymentProtocolVersion === 2 &&
-      operation.operationId !== authz.paymentRecoveryId
-    ) {
-      throw new Error('x402 payment operation identity mismatch')
-    }
-    if (operation && !config.x402.paymentOperations) {
-      throw new Error('durable payment operations are required to settle a claimed operation')
-    }
-    if (operation) {
-      authz.paymentOperationAcquired = operation.acquiredByRequestId === context.requestId
-      if (!authz.paymentOperationAcquired) {
-        throw new Error('payment operation was already claimed')
-      }
-      // Attach owned state before the shared nonce claim. If that claim fails,
-      // the caller can persist release recovery after an ambiguous refund.
-      authz.paymentOperation = operation
-      await markRecoveryClaimed(authz, config)
-    }
-    if (operation && authz.paymentNonceKey) {
-      const claimed = await claimPaymentNonce(
-        state.nonceStore,
-        authz.paymentNonceKey,
-        authz.paymentPayload,
-        `${operation.operationId}:${context.requestId}`,
-      )
-      if (!claimed) {
-        await releaseAfterNonceConflict(authz, config)
-        throw new Error('payment nonce was already consumed')
-      }
-    }
+    await claimX402Payment(authz, authz.paymentPayload, config, state, hooks)
   } else if (authz.paymentMethod === 'mpp') {
-    if (!authz.paymentNonceKey) {
-      throw new Error('MPP payment has no replay identity')
-    }
-    const mppMethod = (authz.mppMethod ?? config.mpp?.method ?? 'blueprintevm').toLowerCase()
-    const durablePayload = durableMppPaymentPayload(authz.paymentPayload)
-    // Only BlueprinTEVM carries x402 authorization fields. Other MPP methods
-    // use the isolated immediate-charge lifecycle below.
-    if (mppMethod === 'blueprintevm' && durablePayload && config.x402.paymentOperations) {
-      const context = paymentAuthorizationContext(authz)
-      await preparePaymentRecovery(authz, config, {
-        kind: 'x402',
-        operationId: `x402:${paymentNonceKey(durablePayload)}`,
-      }, hooks)
-      const operation = await config.x402.paymentOperations.claimPayment(durablePayload, context)
-      if (operation.protocolVersion !== 2) throw new Error('payment operation protocol version mismatch')
-      if (operation.operationId !== authz.paymentRecoveryId) {
-        throw new Error('x402 payment operation identity mismatch')
-      }
-      if (operation.acquiredByRequestId !== context.requestId) {
-        throw new Error('payment operation was already claimed')
-      }
-      authz.paymentPayload = durablePayload
-      authz.paymentOperation = operation
-      authz.paymentOperationAcquired = true
-      await markRecoveryClaimed(authz, config)
-      const claimed = await claimPaymentNonce(
-        state.nonceStore,
-        authz.paymentNonceKey,
-        durablePayload,
-        `${operation.operationId}:${context.requestId}`,
-      )
-      if (!claimed) {
-        await releaseAfterNonceConflict(authz, config)
-        throw new Error('payment nonce was already consumed')
-      }
-    } else if (mppMethod === 'blueprintevm') {
-      const claimed = await claimPaymentNonce(state.nonceStore, authz.paymentNonceKey, authz.paymentPayload ?? {})
-      if (!claimed) throw new Error('payment nonce was already consumed')
-    } else {
-      const lifecycle = config.mpp?.charge
-      if (!lifecycle || lifecycle.protocolVersion !== 1) {
-        throw new Error('MPP charge lifecycle is not configured')
-      }
-      if (!authz.mppCredential) throw new Error('MPP payment credential is unavailable')
-      if (!authz.mppPaymentIdentity) throw new Error('MPP payment identity is unavailable')
-      const operationId = await mppPaymentOperationId(mppMethod, authz.mppPaymentIdentity)
-      await preparePaymentRecovery(authz, config, {
-        kind: 'mpp-charge',
-        method: mppMethod,
-        operationId,
-      }, hooks)
-      const claimed = await claimPaymentNonce(
-        state.nonceStore,
-        authz.paymentNonceKey,
-        authz.paymentPayload ?? {},
-        `${operationId}:${authz.requestId}`,
-      )
-      if (!claimed) {
-        await markRecoveryReconciled(authz, config)
-        throw new Error('payment nonce was already consumed')
-      }
-      const operation = await lifecycle.confirmPayment({
-        operationId,
-        requestId: authz.requestId,
-        agentId: authz.agent.id,
-        consumerId: authz.consumerId,
-        method: mppMethod,
-        credential: authz.mppCredential,
-        amount: authz.requiredPaymentAmount,
-        currencyDecimals: config.x402.currencyDecimals ?? 6,
-      })
-      assertMppChargeOperation(
-        operation,
-        { operationId, requestId: authz.requestId, method: mppMethod },
-        ['confirmed'],
-        false,
-      )
-      authz.mppChargeOperation = operation
-      await markRecoveryClaimed(authz, config)
-      assertMppChargeOperation(
-        operation,
-        { operationId, requestId: authz.requestId, method: mppMethod },
-        ['confirmed'],
-      )
-    }
+    await claimMppPayment(authz, config, state, hooks)
   }
 
   try {
     await state.obs?.onPaymentVerified?.(
-      {
-        requestId: authz.requestId,
-        agentSlug: authz.agent.slug,
-        startMs: authz.startMs,
-      },
+      requestContext(authz),
       {
         method: authz.paymentMethod,
         consumerId: authz.consumerId,
@@ -268,9 +108,164 @@ export async function claimPayment(
     // Observability must not turn a durable claim into a stranded payment.
     console.error(
       '[agent-gateway] payment observer failed for ' + authz.requestId + ':',
-      error instanceof Error ? error.message : String(error),
+      errorText(error),
     )
   }
+}
+
+async function claimX402Payment(
+  authz: AuthorizedRequest,
+  payload: Record<string, unknown>,
+  config: GatewayConfig,
+  state: GatewayState,
+  hooks: PaymentClaimHooks,
+): Promise<void> {
+  const { demoMode, paymentOperations } = config.x402
+  const durable = config.x402.paymentProtocolVersion === 2
+  if (durable) {
+    await preparePaymentRecovery(authz, config, {
+      kind: 'x402',
+      operationId: `x402:${paymentNonceKey(payload)}`,
+    }, hooks)
+  }
+  const context = paymentAuthorizationContext(authz)
+  if (config.x402.authorizePayment) {
+    if (!durable && !demoMode) {
+      throw new Error(
+        'production x402 version 1 cannot use authorizePayment; ' +
+          'use paymentProtocolVersion: 2 with paymentOperations',
+      )
+    }
+    // Version 1 has no durable operation to release if another request wins
+    // the shared nonce while this callback is still running. This callback
+    // remains only for explicit demo-mode compatibility; production callers
+    // must use the durable version 2 operation lifecycle.
+    if (!durable && authz.paymentNonceKey) await claimPaymentNonce(state, authz.paymentNonceKey, payload)
+    const result = await config.x402.authorizePayment(payload, context)
+    if (!result) throw new Error('payment authorization was rejected')
+    if (typeof result !== 'boolean') {
+      await ownPaymentOperation(authz, payload, result, config, state)
+    } else if (durable) {
+      throw new Error('version 2 payment authorization did not return an operation')
+    }
+  } else if (paymentOperations) {
+    await ownPaymentOperation(authz, payload, await paymentOperations.claimPayment(payload, context), config, state)
+  } else if (authz.paymentNonceKey) {
+    await claimPaymentNonce(state, authz.paymentNonceKey, payload)
+  }
+}
+
+async function claimMppPayment(
+  authz: AuthorizedRequest,
+  config: GatewayConfig,
+  state: GatewayState,
+  hooks: PaymentClaimHooks,
+): Promise<void> {
+  if (!authz.paymentNonceKey) {
+    throw new Error('MPP payment has no replay identity')
+  }
+  const method = (authz.mppMethod ?? config.mpp?.method ?? 'blueprintevm').toLowerCase()
+  // Only BlueprinTEVM carries x402 authorization fields. Other MPP methods
+  // use the isolated immediate-charge lifecycle below.
+  if (method === 'blueprintevm') {
+    const payload = durableMppPaymentPayload(authz.paymentPayload)
+    if (!payload || !config.x402.paymentOperations) {
+      await claimPaymentNonce(state, authz.paymentNonceKey, authz.paymentPayload ?? {})
+      return
+    }
+    await preparePaymentRecovery(authz, config, {
+      kind: 'x402',
+      operationId: `x402:${paymentNonceKey(payload)}`,
+    }, hooks)
+    const operation = await config.x402.paymentOperations.claimPayment(payload, paymentAuthorizationContext(authz))
+    authz.paymentPayload = payload
+    await ownPaymentOperation(authz, payload, operation, config, state)
+    return
+  }
+
+  const lifecycle = config.mpp?.charge
+  if (!lifecycle || lifecycle.protocolVersion !== 1) {
+    throw new Error('MPP charge lifecycle is not configured')
+  }
+  if (!authz.mppCredential) throw new Error('MPP payment credential is unavailable')
+  if (!authz.mppPaymentIdentity) throw new Error('MPP payment identity is unavailable')
+  const operationId = await mppPaymentOperationId(method, authz.mppPaymentIdentity)
+  await preparePaymentRecovery(authz, config, { kind: 'mpp-charge', method, operationId }, hooks)
+  await claimPaymentNonce(
+    state,
+    authz.paymentNonceKey,
+    authz.paymentPayload ?? {},
+    `${operationId}:${authz.requestId}`,
+    () => markRecoveryReconciled(authz, config),
+  )
+  const operation = await lifecycle.confirmPayment({
+    operationId,
+    requestId: authz.requestId,
+    agentId: authz.agent.id,
+    consumerId: authz.consumerId,
+    method,
+    credential: authz.mppCredential,
+    amount: authz.requiredPaymentAmount,
+    currencyDecimals: config.x402.currencyDecimals ?? 6,
+  })
+  const expected = { operationId, requestId: authz.requestId, method }
+  assertMppChargeOperation(operation, expected, ['confirmed'], false)
+  authz.mppChargeOperation = operation
+  await markRecoveryClaimed(authz, config)
+  assertMppChargeOperation(operation, expected, ['confirmed'])
+}
+
+/** Take a claimed operation for this request, then its shared nonce. */
+async function ownPaymentOperation(
+  authz: AuthorizedRequest,
+  payload: Record<string, unknown>,
+  operation: PaymentOperation,
+  config: GatewayConfig,
+  state: GatewayState,
+): Promise<void> {
+  if (operation.protocolVersion !== 2) {
+    throw new Error('payment operation protocol version mismatch')
+  }
+  // A recovery record exists only where the protocol demands one.
+  if (authz.paymentRecoveryId && operation.operationId !== authz.paymentRecoveryId) {
+    throw new Error('x402 payment operation identity mismatch')
+  }
+  if (!config.x402.paymentOperations) {
+    throw new Error('durable payment operations are required to settle a claimed operation')
+  }
+  authz.paymentOperationAcquired = operation.acquiredByRequestId === authz.requestId
+  if (!authz.paymentOperationAcquired) {
+    throw new Error('payment operation was already claimed')
+  }
+  // Attach owned state before the shared nonce claim. If that claim fails,
+  // the caller can persist release recovery after an ambiguous refund.
+  authz.paymentOperation = operation
+  await markRecoveryClaimed(authz, config)
+  if (!authz.paymentNonceKey) return
+  await claimPaymentNonce(
+    state,
+    authz.paymentNonceKey,
+    payload,
+    `${operation.operationId}:${authz.requestId}`,
+    () => logReleaseFailure(authz, releasePayment(authz, config, 'shared payment nonce was already owned')),
+  )
+}
+
+/** Claim the nonce that every worker and both payment protocols share, or undo and refuse. */
+async function claimPaymentNonce(
+  state: GatewayState,
+  nonceKey: string,
+  payload: Record<string, unknown>,
+  ownerId?: string,
+  undo?: () => Promise<void>,
+): Promise<void> {
+  const expiry = payload.expiry === undefined
+    ? BigInt(Math.floor(Date.now() / 1000) + 3600)
+    : BigInt(String(payload.expiry))
+  const ttl = nonceTtlSeconds(expiry)
+  if (ttl !== undefined && await claimStoredNonce(state.nonceStore, nonceKey, ttl, ownerId)) return
+  await undo?.()
+  throw new Error('payment nonce was already consumed')
 }
 
 /** Release an owned operation when execution cannot produce a valid receipt. `unused` says that no work ran for this request. */
@@ -388,17 +383,17 @@ export async function releasePaymentAfterFailure(
   config: GatewayConfig,
   reason: string,
   workObserved: boolean,
-  usage?: import('./types').SandboxUsageReceipt,
+  usage?: SandboxUsageReceipt,
 ): Promise<void> {
   if (usage?.budgetEnforced === true) {
     try {
-      await settleAndRecord(authz.agent, authz, usage, config, config.observer)
+      await settleAndRecord(authz, usage, config, config.observer)
       return
     } catch (error) {
       // Settlement owns durable receipt capture before external effects. Keep
       // its measured recovery record if acknowledgement or attribution failed.
       console.error(`[agent-gateway] failed-run receipt settlement pending for ${authz.requestId}:`,
-        error instanceof Error ? error.message : String(error))
+        errorText(error))
     }
   }
   if (workObserved) {
@@ -440,34 +435,6 @@ export async function reclaimPayment(
 ): Promise<PaymentOperationRecoveryResult> {
   if (!config.x402.paymentOperations) throw new Error('durable payment operations are not configured')
   return config.x402.paymentOperations.reclaimPayment(operationId)
-}
-
-async function releaseAfterNonceConflict(
-  authz: AuthorizedRequest,
-  config: GatewayConfig,
-): Promise<void> {
-  try {
-    await releasePayment(authz, config, 'shared payment nonce was already owned')
-  } catch (releaseError) {
-    console.error(
-      `[agent-gateway] payment release failed for ${authz.requestId}:`,
-      releaseError instanceof Error ? releaseError.message : String(releaseError),
-    )
-  }
-}
-
-async function claimPaymentNonce(
-  nonceStore: NonceStore,
-  nonceKey: string,
-  payload: Record<string, unknown>,
-  ownerId?: string,
-): Promise<boolean> {
-  const expiry = payload.expiry === undefined
-    ? BigInt(Math.floor(Date.now() / 1000) + 3600)
-    : BigInt(String(payload.expiry))
-  const ttl = nonceTtlSeconds(expiry)
-  if (ttl === undefined) return false
-  return claimStoredNonce(nonceStore, nonceKey, ttl, ownerId)
 }
 
 function durableMppPaymentPayload(

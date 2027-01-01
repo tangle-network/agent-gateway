@@ -9,12 +9,8 @@
  * declare its own — most consumers will override.
  */
 
+import { paymentMethods } from '../payment-methods'
 import type { AgentMeta, GatewayConfig } from '../types'
-import {
-  isApiKeyAuthEnabled,
-  isMppAuthEnabled,
-  isX402AuthEnabled,
-} from '../verify'
 import type { AgentCard, AgentSkill } from './types'
 
 export function buildAgentCard(
@@ -23,10 +19,7 @@ export function buildAgentCard(
   agentUrl: string,
 ): AgentCard {
   const a2aConfig = config.a2a === false ? undefined : config.a2a
-  const schemes: string[] = []
-  if (isX402AuthEnabled(config)) schemes.push('x402')
-  if (isMppAuthEnabled(config)) schemes.push('mpp')
-  if (isApiKeyAuthEnabled(config)) schemes.push('Bearer')
+  const schemes = paymentMethods(config).map(({ type }) => type === 'api_key' ? 'Bearer' : type)
 
   const skills: AgentSkill[] =
     agent.skills && agent.skills.length > 0

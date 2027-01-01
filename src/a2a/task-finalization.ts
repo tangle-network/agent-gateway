@@ -159,7 +159,7 @@ export async function settleFinalizingTask(
 ): Promise<Task> {
   let current = task
   const markRecorded = async () => { current = await markUsageRecorded(ctx.taskStore, current) }
-  await settleAndRecord(authz.agent, authz, record.receipt, ctx.config, ctx.state.obs, {
+  await settleAndRecord(authz, record.receipt, ctx.config, ctx.state.obs, {
     ...options,
     onUsageRecorded: markRecorded,
   })

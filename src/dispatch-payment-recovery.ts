@@ -2,6 +2,7 @@ import {
   PAYMENT_RECOVERY_VERSION,
   PaymentRecoveryFenceError,
   PaymentRecoveryReplayError,
+  reconciledRecovery,
   recoveryTiming,
   serializePaymentOperation,
   updateOwnedPaymentRecovery,
@@ -164,8 +165,6 @@ export async function markRecoveryReleasing(
   config: GatewayConfig,
   reason: string,
 ): Promise<void> {
-  const recovery = config.paymentRecovery
-  if (!recovery || !authz.paymentRecoveryId) return
   await updateRecovery(authz, config, (record) => ({
     ...record,
     state: 'releasing',
@@ -179,18 +178,11 @@ export async function markRecoveryReconciled(
   authz: AuthorizedRequest,
   config: GatewayConfig,
 ): Promise<void> {
-  const recovery = config.paymentRecovery
-  if (!recovery || !authz.paymentRecoveryId) return
   const now = Date.now()
-  await updateRecovery(authz, config, (record) => ({
+  await updateRecovery(authz, config, (record) => reconciledRecovery({
     ...record,
-    state: 'reconciled',
     payment: recoveryTarget(authz, record.payment),
-    lease: undefined,
-    lastError: undefined,
-    nextAttemptAt: Number.MAX_SAFE_INTEGER,
-    reconciledAt: now,
-  }), now)
+  }, now), now)
 }
 
 export function assertX402V1SettlementSafe(authz: AuthorizedRequest, config: GatewayConfig): void {
@@ -213,8 +205,6 @@ export async function markRecoverySettling(
   settlementBasis: PaymentSettlementBasis,
   config: GatewayConfig,
 ): Promise<void> {
-  const recovery = config.paymentRecovery
-  if (!recovery || !authz.paymentRecoveryId) return
   await updateRecovery(authz, config, (record) => {
     const next: PaymentRecoveryRecord = {
       ...record,
@@ -240,8 +230,6 @@ export async function markRecoveryUsageRecorded(
   authz: AuthorizedRequest,
   config: GatewayConfig,
 ): Promise<void> {
-  const recovery = config.paymentRecovery
-  if (!recovery || !authz.paymentRecoveryId) return
   await updateRecovery(authz, config, (record) => ({
     ...record,
     usageRecorded: true,

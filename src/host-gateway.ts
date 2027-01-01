@@ -68,7 +68,7 @@ async function runTurn(
       if (event.type === 'text') { if (event.delta) onText(event.delta) }
       else if (event.type === 'finish') {
         if (turn.replayed) return event
-        if (event.usage) await settleAndRecord(authz.agent, authz, event.usage, config, config.observer)
+        if (event.usage) await settleAndRecord(authz, event.usage, config, config.observer)
         else if (owes(authz)) throw new Error('A paid turn ended without its usage.')
         return event
       }
