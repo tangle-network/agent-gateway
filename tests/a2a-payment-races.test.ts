@@ -408,6 +408,61 @@ describe('A2A payment ownership races', () => {
     },
   )
 
+  it.each(['message/send', 'message/stream'])(
+    'keeps the finished answer of %s when another writer changes the working task before settlement',
+    async (method) => {
+      class AnnotatingStore extends InMemoryTaskStore {
+        settledTaskId = ''
+        override async compareAndSet(expected: Task, next: Task): Promise<boolean> {
+          if (!this.settledTaskId && next.metadata?.gatewayFinalizing) {
+            this.settledTaskId = expected.id
+            await super.compareAndSet(expected, { ...expected, metadata: { ...expected.metadata, note: 'kept' } })
+          }
+          return super.compareAndSet(expected, next)
+        }
+      }
+      const taskStore = new AnnotatingStore()
+      const operations = new MemoryPaymentOperations()
+      const nonce = method === 'message/send' ? '85' : '86'
+      let recorded = 0
+      const app = new Hono()
+      app.route('/v1/agents', createTestGateway({
+        authorizeConsumer: async () => ({ allow: true }),
+        resolveAgent: async () => agent,
+        getSandbox: async () => ({
+          async *streamPrompt() {
+            yield { type: 'message.part.updated', data: { part: { type: 'text' }, delta: 'paid answer' } }
+            yield { type: 'sandbox.usage', data: { usage: usage() } }
+          },
+        }),
+        recordUsage: async () => { recorded += 1 },
+        x402: {
+          operatorAddress,
+          chainId: 1,
+          verifySigner: async () => true,
+          paymentProtocolVersion: 2,
+          paymentOperations: operations,
+        },
+        nonceStore: new MemoryNonceStore(),
+        a2a: { taskStore },
+      }))
+
+      const response = await app.request('/v1/agents/a2a-races', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Payment-Signature': paymentHeader(nonce) },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { message: message('run') } }),
+      })
+      await response.text()
+      const task = await taskStore.get(taskStore.settledTaskId)
+
+      expect(task?.status.state).toBe('completed')
+      expect(task?.artifacts?.[0]?.parts).toEqual([{ kind: 'text', text: 'paid answer' }])
+      expect(task?.metadata?.note).toBe('kept')
+      expect(recorded).toBe(1)
+      expect(operations.get(`x402:${commitment}:${nonce}`)?.state).toBe('settled')
+    },
+  )
+
   it('allows only one concurrent continuation to claim and settle a task', async () => {
     const taskStore = new InMemoryTaskStore()
     await taskStore.put({

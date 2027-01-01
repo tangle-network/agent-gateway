@@ -113,6 +113,27 @@ export function clearFinalizationMarker(task: Task): Task {
   return clearTaskMetadata(task, FINALIZING_METADATA_KEY)
 }
 
+/**
+ * Store the record that settles a task. The compare-and-set decides every race. A write
+ * that only changed the task is not a reason to drop a finished run, so it starts again
+ * from the stored task while `mayFinalize` accepts it.
+ */
+export async function beginFinalization(
+  taskStore: TaskStateStore,
+  task: Task,
+  record: FinalizationRecord,
+  mayFinalize: (current: Task) => boolean,
+): Promise<{ kind: 'begun'; task: Task } | { kind: 'lost'; task: Task | undefined }> {
+  let current: Task | undefined = task
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    if (!current || isTaskFinalizing(current) || !mayFinalize(current)) return { kind: 'lost', task: current }
+    const finalizing = withFinalizationRecord(current, record)
+    if (await compareAndSetTask(taskStore, current, finalizing)) return { kind: 'begun', task: finalizing }
+    current = await taskStore.get(task.id)
+  }
+  throw new Error(`A2A task '${task.id}' changed too many times before settlement`)
+}
+
 export async function markUsageRecorded(taskStore: TaskStateStore, task: Task): Promise<Task> {
   const record = readFinalizationRecord(task)
   if (!record || record.usageRecorded) return task
@@ -173,24 +194,24 @@ export async function completeCanceledTask(
   }
 
   const record = buildFinalizationRecord(authz, usage, artifact, false, undefined, 'canceled')
-  let candidate: Task | undefined = await ctx.taskStore.get(task.id) ?? task
-  let finalizing: Task | undefined
-  for (let attempt = 0; candidate && !finalizing && attempt < 8; attempt += 1) {
-    if (isTaskFinalizing(candidate)) return candidate
-    if (isTerminal(candidate.status.state) && candidate.status.state !== 'canceled') return candidate
-    const next = withFinalizationRecord(candidate, record)
-    if (await compareAndSetTask(ctx.taskStore, candidate, next)) finalizing = next
-    else candidate = await ctx.taskStore.get(task.id)
+  const begun = await beginFinalization(
+    ctx.taskStore,
+    await ctx.taskStore.get(task.id) ?? task,
+    record,
+    (current) => current.status.state === 'canceled' || !isTerminal(current.status.state),
+  )
+  if (begun.kind === 'lost') {
+    if (begun.task) return begun.task
+    throw new Error(`A2A task '${task.id}' disappeared before cancellation settlement`)
   }
-  if (!finalizing) throw new Error(`A2A task '${task.id}' changed before cancellation settlement`)
 
   try {
-    return await settleFinalizingTask(authz, finalizing, record, ctx)
+    return await settleFinalizingTask(authz, begun.task, record, ctx)
   } catch (settlementError) {
     await releasePaymentAfterFailure(authz, ctx.config, errorText(settlementError), true)
     const retained = await retainFinalization(ctx.taskStore, task.id, record.lease.id, settlementError)
     console.error(`[a2a] canceled task settlement retained for ${authz.requestId}:`, errorText(settlementError))
-    return retained ?? finalizing
+    return retained ?? begun.task
   }
 }
 

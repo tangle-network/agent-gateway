@@ -107,6 +107,11 @@ export async function renewTaskExecution(
   throw new Error(`A2A task '${taskId}' changed too many times while execution was active`)
 }
 
+/** Whether a working task still belongs to the run that this request started. */
+export function ownsTaskExecution(task: Task, requestId: string): boolean {
+  return task.status.state === 'working' && readTaskExecution(task)?.requestId === requestId
+}
+
 /** Remote cancellation is rejected while a live execution fence is held. */
 export function hasActiveTaskExecution(task: Task, now = Date.now()): boolean {
   const marker = readTaskExecution(task)

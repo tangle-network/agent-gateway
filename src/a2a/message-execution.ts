@@ -11,15 +11,20 @@ import { SandboxStreamError } from '../sandbox-stream-error'
 import type { SandboxUsageReceipt } from '../types'
 import type { A2AContext } from './context'
 import { dispatchDetachedSandboxStreamRich, taskExecutionTurnId } from './detached-sandbox'
-import { attachTaskExecutionReference, claimTaskExecution, renewTaskExecution } from './execution-fence'
+import {
+  attachTaskExecutionReference,
+  claimTaskExecution,
+  ownsTaskExecution,
+  renewTaskExecution,
+} from './execution-fence'
 import { eventStreamResponse, fail, ok, sseEvent } from './jsonrpc'
 import { releaseTaskPayment } from './payment-recovery'
 import {
+  beginFinalization,
   buildFinalizationRecord,
   completeCanceledTask,
   retainFinalization,
   settleFinalizingTask,
-  withFinalizationRecord,
 } from './task-finalization'
 import {
   compareAndSetTask,
@@ -213,15 +218,18 @@ async function runMessage(
     // A question without words keeps the answer that the task already has.
     const artifact = text || !question ? responseTextToArtifact(text, `${id}-artifact-0`) : null
     const record = buildFinalizationRecord(authz, usage, artifact, question !== undefined, question?.prompt)
-    const finalizing = withFinalizationRecord(task, record)
-    // The durable compare-and-set decides the race against a cancellation.
-    if (!await compareAndSetTask(taskStore, task, finalizing)) {
-      const current = await taskStore.get(id)
-      if (current?.status.state !== 'canceled') throw new Error('A2A task changed before payment settlement')
-      return { kind: 'canceled', task: await completeCanceledTask(authz, current, text, usage, workObserved, ctx) }
+    const begun = await beginFinalization(
+      taskStore,
+      task,
+      record,
+      (current) => ownsTaskExecution(current, authz.requestId),
+    )
+    if (begun.kind === 'lost') {
+      if (begun.task?.status.state !== 'canceled') throw new Error('A2A task changed before payment settlement')
+      return { kind: 'canceled', task: await completeCanceledTask(authz, begun.task, text, usage, workObserved, ctx) }
     }
     finalizationLeaseId = record.lease.id
-    return { kind: 'settled', task: await settleFinalizingTask(authz, finalizing, record, ctx) }
+    return { kind: 'settled', task: await settleFinalizingTask(authz, begun.task, record, ctx) }
   } catch (error) {
     const released = await releaseTaskPayment(
       authz,
