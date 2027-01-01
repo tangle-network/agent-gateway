@@ -27,3 +27,29 @@ Use a computed property (`['__proto__']`) if that literal scope needs prerequisi
 The expiry check uses whole seconds to match the bundled SQL store.
 Other scopes retain the existing optional-expiry behavior.
 Request-time authentication must still enforce all required permissions, expiry, revocation, and workspace access.
+
+## One limit for a request and the work it starts
+
+A key with a spending limit can hold money for several pieces of work at once.
+The gateway holds the price of each request by itself when `apiKeyReservationLifecycle` is set.
+For work that goes on after the answer, such as a run that the request proposed, the app takes a second hold on the same key:
+
+```ts
+const { reservations } = apiKeyStore                       // SqlApiKeyStore
+const runId = `run:${run.id}`                              // one id per piece of work, never reused
+
+if (!await reservations.reserve(keyId, runId, 800)) {      // the most it may cost, in cents
+  throw new GatewayRefusal(402, 'spending_limit', 'The run does not fit in what is left of this key\'s limit.')
+}
+await reservations.begin(keyId, runId)                     // just before the work starts
+const costCents = await startRun(run, { maxCostCents: 800 })
+await apiKeyStore.recordUsage(keyId, costCents, runId)     // what it really cost
+```
+
+`reserve` answers `false` only when spent money, open holds and the new hold together would pass the limit.
+`recordUsage` replaces the hold with the real cost, so the rest is free for the next request.
+Repeating it with the same id and cost charges once.
+
+- The runner must enforce the maximum itself. `recordUsage` refuses a cost above the hold, and the hold then stays.
+- Call `release(keyId, runId)` when the work never began. After `begin` a hold stays until its cost is recorded, because something may have run. Pass `true` as the third argument only when you know that nothing did.
+- `begin` refuses a key that has expired or was deleted in the meantime.
