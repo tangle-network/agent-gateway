@@ -4,3 +4,14 @@ export function requireSqlIdentifier(value: string): string {
   }
   return value
 }
+
+/** An integer column. Drivers return large ones as text or bigint. */
+export type SqlInteger = number | string | bigint
+
+export function sqlSafeInteger(value: SqlInteger, column: string): number {
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed)) {
+    throw new TypeError(`${column} must be a safe integer`)
+  }
+  return parsed
+}

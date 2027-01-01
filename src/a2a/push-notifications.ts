@@ -39,6 +39,7 @@
  *   { "taskId": "task_abc", "state": "completed", "task": { ...full Task... } }
  */
 
+import { errorText } from '../error-text'
 import type { SqlAdapter } from './task-store-sql'
 import type { Task } from './types'
 
@@ -234,37 +235,20 @@ export class SqlPushNotificationStore implements PushNotificationStore {
   }
 
   async get(taskId: string, configId: string): Promise<PushNotificationConfig | undefined> {
-    const rows = await this.db.query<{
-      config_id: string
-      url: string
-      token: string | null
-      authentication: string | null
-    }>(
-      `SELECT config_id, url, token, authentication FROM ${this.table} WHERE task_id = ? AND config_id = ?`,
-      [taskId, configId],
-    )
-    const row = rows[0]
-    if (!row) return undefined
-    return {
-      id: row.config_id,
-      url: row.url,
-      token: row.token ?? undefined,
-      authentication: row.authentication
-        ? (JSON.parse(row.authentication) as PushNotificationAuthentication)
-        : undefined,
-    }
+    return (await this.read('task_id = ? AND config_id = ?', [taskId, configId]))[0]
   }
 
-  async list(taskId: string): Promise<PushNotificationConfig[]> {
+  list(taskId: string): Promise<PushNotificationConfig[]> {
+    return this.read('task_id = ?', [taskId])
+  }
+
+  private async read(where: string, params: readonly unknown[]): Promise<PushNotificationConfig[]> {
     const rows = await this.db.query<{
       config_id: string
       url: string
       token: string | null
       authentication: string | null
-    }>(
-      `SELECT config_id, url, token, authentication FROM ${this.table} WHERE task_id = ?`,
-      [taskId],
-    )
+    }>(`SELECT config_id, url, token, authentication FROM ${this.table} WHERE ${where}`, params)
     return rows.map((row) => ({
       id: row.config_id,
       url: row.url,
@@ -347,28 +331,16 @@ async function deliverPushNotificationsInternal(args: PushDeliveryOptions): Prom
 
   const results: PushDeliveryResult[] = []
   for (const config of configs) {
-    // Validate before claiming so policy rejection remains retryable.
-    try {
-      const url = validatePushNotificationUrl(config.url)
-      if (!url) {
-        throw new Error('push notification URL is not a safe HTTPS destination')
-      }
-      if (args.requireUrlValidator && !args.urlValidator) {
-        throw new Error('push notification URL validation is not configured')
-      }
-      if (args.urlValidator && !await args.urlValidator(url)) {
-        throw new Error('push notification URL was rejected by host policy')
-      }
-    } catch (err) {
-      const result: PushDeliveryResult = {
-        taskId: args.task.id,
-        configId: config.id,
-        url: config.url,
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      }
+    const report = (outcome: Pick<PushDeliveryResult, 'ok' | 'status' | 'error'>) => {
+      const result = { taskId: args.task.id, configId: config.id, url: config.url, ...outcome }
       args.onDelivery?.(result)
       results.push(result)
+    }
+    // Validate before claiming so policy rejection remains retryable.
+    try {
+      await assertPushDestination(config.url, args)
+    } catch (error) {
+      report({ ok: false, error: errorText(error) })
       continue
     }
 
@@ -386,9 +358,9 @@ async function deliverPushNotificationsInternal(args: PushDeliveryOptions): Prom
       headers.Authorization = `${scheme} ${config.authentication.credentials}`
     }
 
-    let result: PushDeliveryResult
+    let response: Response
     try {
-      const res = await fetcher(config.url, {
+      response = await fetcher(config.url, {
         method: 'POST',
         headers,
         body,
@@ -396,29 +368,32 @@ async function deliverPushNotificationsInternal(args: PushDeliveryOptions): Prom
         // could be an internal HTTP service or instance metadata endpoint.
         redirect: 'manual',
       })
-      result = {
-        taskId: args.task.id,
-        configId: config.id,
-        url: config.url,
-        ok: res.ok,
-        status: res.status,
-        ...(res.status >= 300 && res.status < 400
-          ? { error: 'push notification redirect rejected' }
-          : {}),
-      }
-    } catch (err) {
-      result = {
-        taskId: args.task.id,
-        configId: config.id,
-        url: config.url,
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      }
+    } catch (error) {
+      report({ ok: false, error: errorText(error) })
+      continue
     }
-    args.onDelivery?.(result)
-    results.push(result)
+    const { ok, status } = response
+    report({
+      ok,
+      status,
+      ...(status >= 300 && status < 400 ? { error: 'push notification redirect rejected' } : {}),
+    })
   }
   return results
+}
+
+async function assertPushDestination(
+  value: string,
+  policy: Pick<PushDeliveryOptions, 'requireUrlValidator' | 'urlValidator'>,
+): Promise<void> {
+  const url = validatePushNotificationUrl(value)
+  if (!url) throw new Error('push notification URL is not a safe HTTPS destination')
+  if (policy.requireUrlValidator && !policy.urlValidator) {
+    throw new Error('push notification URL validation is not configured')
+  }
+  if (policy.urlValidator && !await policy.urlValidator(url)) {
+    throw new Error('push notification URL was rejected by host policy')
+  }
 }
 
 export interface PushDeliveryResult {

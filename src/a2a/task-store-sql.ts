@@ -40,11 +40,11 @@
  *   await store.migrate()
  */
 
-import { inspectTaskExecution } from './execution-fence'
+import { inspectTaskExecution, ownsLiveExecution } from './execution-fence'
 import { hasPendingPaymentRecovery } from './task-metadata'
 import type { TaskStore } from './task-store'
 import type { Task } from './types'
-import { requireSqlIdentifier } from '../sql'
+import { requireSqlIdentifier, sqlSafeInteger, type SqlInteger } from '../sql'
 
 /**
  * Minimal SQL driver shape — identical to agent-runtime's `SqlAdapter` so the
@@ -96,6 +96,10 @@ export interface D1StmtLike {
 
 const DEFAULT_TTL_MS = 60 * 60 * 1000
 
+const TASK_COLUMNS = [
+  'context_id', 'state', 'payload', 'updated_at', 'execution_request_id', 'execution_lease_expires_at',
+]
+
 export function sqlTaskStoreSchemaStatements(tableName = 'a2a_tasks'): readonly [string, string] {
   const table = requireSqlIdentifier(tableName)
   return [
@@ -146,9 +150,9 @@ export class SqlTaskStore implements TaskStore {
   } | undefined> {
     const rows = await this.db.query<{
       payload: string
-      updated_at: number | string | bigint
+      updated_at: SqlInteger
       execution_request_id?: string | null
-      execution_lease_expires_at?: number | string | bigint | null
+      execution_lease_expires_at?: SqlInteger | null
     }>(
       `SELECT payload, updated_at, execution_request_id, execution_lease_expires_at FROM ${this.table} WHERE id = ?`,
       [id],
@@ -224,61 +228,26 @@ export class SqlTaskStore implements TaskStore {
   }
 
   private async insert(task: Task): Promise<number> {
-    const payload = JSON.stringify(task)
-    const [executionRequestId, executionLeaseExpiresAt] = executionColumns(task)
     const result = await this.db.exec(
-      `INSERT INTO ${this.table} (id, context_id, state, payload, updated_at, execution_request_id, execution_lease_expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [
-        task.id,
-        task.contextId,
-        task.status.state,
-        payload,
-        Date.now(),
-        executionRequestId,
-        executionLeaseExpiresAt,
-      ],
+      `INSERT INTO ${this.table} (id, ${TASK_COLUMNS.join(', ')}) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [task.id, ...rowValues(task)],
+    )
+    return result.rowsAffected
+  }
+
+  private async update(task: Task, where: string, params: readonly unknown[]): Promise<number> {
+    const result = await this.db.exec(
+      `UPDATE ${this.table} SET ${TASK_COLUMNS.map((column) => `${column} = ?`).join(', ')} WHERE ${where}`,
+      [...rowValues(task), ...params],
     )
     return result.rowsAffected
   }
 
   async put(task: Task): Promise<void> {
-    const payload = JSON.stringify(task)
-    const updatedAt = Date.now()
-    const [executionRequestId, executionLeaseExpiresAt] = executionColumns(task)
     // Adapter-agnostic upsert: try update, fall back to insert if no row
     // existed. Avoids needing ON CONFLICT (postgres) vs INSERT OR REPLACE
     // (sqlite/libSQL) divergence at the SQL layer.
-    const updated = await this.db.exec(
-      `UPDATE ${this.table}
-       SET context_id = ?, state = ?, payload = ?, updated_at = ?,
-           execution_request_id = ?, execution_lease_expires_at = ?
-       WHERE id = ?`,
-      [
-        task.contextId,
-        task.status.state,
-        payload,
-        updatedAt,
-        executionRequestId,
-        executionLeaseExpiresAt,
-        task.id,
-      ],
-    )
-    if (updated.rowsAffected === 0) {
-      await this.db.exec(
-        `INSERT INTO ${this.table} (id, context_id, state, payload, updated_at, execution_request_id, execution_lease_expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [
-          task.id,
-          task.contextId,
-          task.status.state,
-          payload,
-          updatedAt,
-          executionRequestId,
-          executionLeaseExpiresAt,
-        ],
-      )
-    }
+    if (await this.update(task, 'id = ?', [task.id]) === 0) await this.insert(task)
   }
 
   async createIfAbsent(task: Task): Promise<boolean> {
@@ -305,26 +274,7 @@ export class SqlTaskStore implements TaskStore {
   }
 
   async compareAndSet(expected: Task, next: Task): Promise<boolean> {
-    const expectedPayload = JSON.stringify(expected)
-    const payload = JSON.stringify(next)
-    const [executionRequestId, executionLeaseExpiresAt] = executionColumns(next)
-    const result = await this.db.exec(
-      `UPDATE ${this.table}
-       SET context_id = ?, state = ?, payload = ?, updated_at = ?,
-           execution_request_id = ?, execution_lease_expires_at = ?
-       WHERE id = ? AND payload = ?`,
-      [
-        next.contextId,
-        next.status.state,
-        payload,
-        Date.now(),
-        executionRequestId,
-        executionLeaseExpiresAt,
-        expected.id,
-        expectedPayload,
-      ],
-    )
-    return result.rowsAffected === 1
+    return await this.update(next, 'id = ? AND payload = ?', [expected.id, JSON.stringify(expected)]) === 1
   }
 
   async compareAndSetExecution(
@@ -333,45 +283,19 @@ export class SqlTaskStore implements TaskStore {
     requestId: string,
     now: number,
   ): Promise<boolean> {
-    const expectedMarker = inspectTaskExecution(expected)
-    const nextMarker = inspectTaskExecution(next)
-    if (
-      expectedMarker.state !== 'valid' ||
-      nextMarker.state !== 'valid' ||
-      expectedMarker.marker.requestId !== requestId ||
-      nextMarker.marker.requestId !== requestId ||
-      expectedMarker.marker.lease.expiresAt <= now ||
-      nextMarker.marker.lease.expiresAt <= now
-    ) return false
-    const expectedPayload = JSON.stringify(expected)
-    const payload = JSON.stringify(next)
-    const updatedAt = Date.now()
+    if (!ownsLiveExecution(expected, requestId, now) || !ownsLiveExecution(next, requestId, now)) return false
     // Both NULL columns identify a legacy row whose payload still owns the fence.
-    const result = await this.db.exec(
-      `UPDATE ${this.table}
-       SET context_id = ?, state = ?, payload = ?, updated_at = ?,
-           execution_request_id = ?, execution_lease_expires_at = ?
-       WHERE id = ?
+    return await this.update(
+      next,
+      `id = ?
          AND payload = ?
          AND state = 'working'
          AND (
            (execution_request_id = ? AND execution_lease_expires_at > ?)
            OR (execution_request_id IS NULL AND execution_lease_expires_at IS NULL)
          )`,
-      [
-        next.contextId,
-        next.status.state,
-        payload,
-        updatedAt,
-        nextMarker.marker.requestId,
-        nextMarker.marker.lease.expiresAt,
-        expected.id,
-        expectedPayload,
-        requestId,
-        now,
-      ],
-    )
-    return result.rowsAffected === 1
+      [expected.id, JSON.stringify(expected), requestId, now],
+    ) === 1
   }
 
   async delete(id: string): Promise<void> {
@@ -392,7 +316,7 @@ export class SqlTaskStore implements TaskStore {
   async listByContext(contextId: string): Promise<Task[]> {
     const rows = await this.db.query<{
       payload: string
-      updated_at: number | string | bigint
+      updated_at: SqlInteger
     }>(
       `SELECT payload, updated_at FROM ${this.table} WHERE context_id = ? ORDER BY updated_at DESC`,
       [contextId],
@@ -410,17 +334,16 @@ export class SqlTaskStore implements TaskStore {
   }
 }
 
-function sqlSafeInteger(value: number | string | bigint, column: string): number {
-  const parsed = typeof value === 'number' ? value : Number(value)
-  if (!Number.isSafeInteger(parsed)) {
-    throw new TypeError(`${column} must be a safe integer`)
-  }
-  return parsed
-}
-
-function executionColumns(task: Task): [string | null, number | null] {
+/** What a task's row holds, in the order of `TASK_COLUMNS`. */
+function rowValues(task: Task): unknown[] {
   const inspection = inspectTaskExecution(task)
-  return inspection.state === 'valid'
-    ? [inspection.marker.requestId, inspection.marker.lease.expiresAt]
-    : [null, null]
+  return [
+    task.contextId,
+    task.status.state,
+    JSON.stringify(task),
+    Date.now(),
+    ...(inspection.state === 'valid'
+      ? [inspection.marker.requestId, inspection.marker.lease.expiresAt]
+      : [null, null]),
+  ]
 }
