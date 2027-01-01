@@ -31,7 +31,8 @@ Request-time authentication must still enforce all required permissions, expiry,
 ## One limit for a request and the work it starts
 
 A key with a spending limit can hold money for several pieces of work at once.
-The gateway holds the price of each request by itself when `apiKeyReservationLifecycle` is set.
+The gateway holds the price of each request by itself when the app sets both `claimApiKeyRequest: createApiKeyRequestClaim(apiKeyStore)`, which takes the hold, and `apiKeyReservationLifecycle`, which begins and releases it.
+Without the first, it refuses every request of a key with a limit.
 For work that goes on after the answer, such as a run that the request proposed, the app takes a second hold on the same key:
 
 ```ts
