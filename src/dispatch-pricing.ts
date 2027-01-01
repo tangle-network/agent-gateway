@@ -111,11 +111,6 @@ export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4)
 }
 
-/** Include the host-owned system prompt because the provider bills it too. */
-export function estimateBillableInputTokens(agent: AgentMeta, userMessage: string): number {
-  return estimateTokens(userMessage) + estimateTokens(agent.systemPrompt ?? '')
-}
-
 /** A tokenizer cannot emit more tokens than the UTF-8 bytes it consumes. */
 export function maximumBillableInputTokens(agent: AgentMeta, userMessage: string): number
 export function maximumBillableInputTokens(agent: AgentMeta, messages: readonly ChatMessage[]): number

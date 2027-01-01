@@ -12,8 +12,6 @@ export type {
 } from './dispatch-types'
 
 export {
-  estimateBillableInputTokens,
-  estimateTokens,
   maximumBillableInputTokens,
   requiredX402Amount,
 } from './dispatch-pricing'
@@ -32,7 +30,6 @@ export {
 
 export {
   buildGatewaySandboxContext,
-  dispatchSandboxStream,
   dispatchSandboxStreamRich,
   SandboxStreamError,
 } from './dispatch-sandbox'

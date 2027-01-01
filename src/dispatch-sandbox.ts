@@ -31,30 +31,8 @@ export function buildGatewaySandboxContext(
   }
 }
 
-export async function* dispatchSandboxStream(
-  agent: AgentMeta,
-  userMessage: string,
-  consumerId: string,
-  config: GatewayConfig,
-  signal?: AbortSignal,
-  sessionId?: string,
-  maxOutputTokens?: number,
-): AsyncIterable<string> {
-  for await (const event of dispatchSandboxStreamRich(
-    agent,
-    userMessage,
-    consumerId,
-    config,
-    signal,
-    sessionId,
-    maxOutputTokens,
-  )) {
-    if (event.kind === 'text') yield event.delta
-  }
-}
-
 /**
- * Like `dispatchSandboxStream` but yields a discriminated union so callers can
+ * Run one prompt in the agent's sandbox. Yields a discriminated union so callers can
  * react to `input-required` signals from the sandbox. The sandbox opts in by
  * emitting `{ type: 'input-required', data: { inputRequired: { prompt? } } }`
  * (or by setting `data.inputRequired` on any event); sandboxes that don't emit
@@ -98,6 +76,8 @@ export async function* dispatchSandboxStreamRich(
   let observedReasoningTokens = 0
   let observedToolTokens = 0
   let observedToolCalls = 0
+  const observedUsage = () =>
+    withObservedUsage(usageParts, observedReasoningTokens, observedToolTokens, observedToolCalls)
   let legacyOutputText = ''
   const executionController = new AbortController()
   const forwardAbort = () => executionController.abort()
@@ -162,8 +142,7 @@ export async function* dispatchSandboxStreamRich(
         // The producer must send that receipt before its terminal error.
         let usage: SandboxUsageReceipt
         try {
-          usage = finalizeUsage(withObservedUsage(usageParts, observedReasoningTokens,
-            observedToolTokens, observedToolCalls), executionBudget)
+          usage = finalizeUsage(observedUsage(), executionBudget)
         } catch (cause) {
           throw new SandboxStreamError(event, { cause })
         }
@@ -181,12 +160,7 @@ export async function* dispatchSandboxStreamRich(
           nonNegativeSafeInteger(event.data.tool.outputTokens ?? 0, 'tool output tokens')
         yield { kind: 'activity' }
       }
-      enforceUsageBudget(withObservedUsage(
-        usageParts,
-        observedReasoningTokens,
-        observedToolTokens,
-        observedToolCalls,
-      ), executionBudget)
+      enforceUsageBudget(observedUsage(), executionBudget)
       if (
         event.type === 'message.part.updated' &&
         event.data?.part?.type === 'text' &&
@@ -206,16 +180,7 @@ export async function* dispatchSandboxStreamRich(
         continue
       }
       if (event.type === 'input-required' || event.data?.inputRequired) {
-        const usage = completeUsage(
-          usageParts,
-          observedReasoningTokens,
-          observedToolTokens,
-          observedToolCalls,
-          userMessage,
-          legacyOutputText,
-          executionBudget,
-          requiresReceipt,
-        )
+        const usage = completeUsage(observedUsage(), userMessage, legacyOutputText, executionBudget, requiresReceipt)
         yield { kind: 'input-required', prompt: event.data?.inputRequired?.prompt }
         // Terminal for the sandbox stream — sandbox SHOULD stop emitting until
         // the gateway dispatches a continuation message with the new user input.
@@ -223,17 +188,10 @@ export async function* dispatchSandboxStreamRich(
         return
       }
     }
-    const usage = completeUsage(
-      usageParts,
-      observedReasoningTokens,
-      observedToolTokens,
-      observedToolCalls,
-      userMessage,
-      legacyOutputText,
-      executionBudget,
-      requiresReceipt,
-    )
-    yield { kind: 'usage', usage }
+    yield {
+      kind: 'usage',
+      usage: completeUsage(observedUsage(), userMessage, legacyOutputText, executionBudget, requiresReceipt),
+    }
   } finally {
     if (heartbeatTimer !== undefined) clearInterval(heartbeatTimer)
     const pendingHeartbeat = heartbeatInFlight
@@ -438,16 +396,12 @@ function completeLegacyUsage(
 }
 
 function completeUsage(
-  parts: Partial<SandboxUsageReceipt>,
-  reasoningTokens: number,
-  toolTokens: number,
-  toolCallCount: number,
+  observed: Partial<SandboxUsageReceipt>,
   userMessage: string,
   outputText: string,
   budget: SandboxExecutionBudget,
   requiresReceipt: boolean,
 ): SandboxUsageReceipt {
-  const observed = withObservedUsage(parts, reasoningTokens, toolTokens, toolCallCount)
   if (requiresReceipt) return finalizeUsage(observed, budget)
 
   // Legacy API-key calls may report only the fields their adapter knows. Keep

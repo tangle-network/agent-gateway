@@ -16,11 +16,6 @@ export function mppReplayNonceKey(authHeader: string): string | undefined {
   return decoded ? canonicalMppNonceKey(decoded.method, decoded.payload, decoded.credential) : undefined
 }
 
-/** Return the decoded MPP payload for a durable payment claim. */
-export function mppPaymentPayload(authHeader: string): Record<string, unknown> | undefined {
-  return decodeMppCredential(authHeader)?.payload
-}
-
 /** Return the decoded method credential for the post-guard charge lifecycle. */
 export function mppPaymentCredential(authHeader: string): string | undefined {
   return decodeMppCredential(authHeader)?.credential
@@ -47,7 +42,8 @@ function encodeBase64Url(value: string): string {
   return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
 }
 
-function decodeMppCredential(authHeader: string): DecodedMppCredential | undefined {
+/** Read an `Authorization: Payment <method> <base64url-credential>` header. */
+export function decodeMppCredential(authHeader: string): DecodedMppCredential | undefined {
   const match = authHeader.match(/^Payment\s+(\S+)\s+(\S+)$/i)
   if (!match) return undefined
   const [, rawMethod, credentialB64] = match
@@ -225,19 +221,11 @@ export async function verifyMppCredential(
   minimumAmount = 1n,
   markNonce = true,
 ): Promise<VerifiedMppCredential | null> {
-  // MPP format: "Payment <method> <base64url-credential>"
-  const match = authHeader.match(/^Payment\s+(\S+)\s+(\S+)$/i)
-  if (!match) return null
-
-  const [, rawMethod] = match
-  const method = rawMethod.toLowerCase()
-  if (method !== (config.method ?? 'blueprintevm').toLowerCase()) return null
+  const decodedCredential = decodeMppCredential(authHeader)
+  if (!decodedCredential || decodedCredential.method !== (config.method ?? 'blueprintevm').toLowerCase()) return null
+  const { method, credential: decoded, payload } = decodedCredential
 
   try {
-    const decodedCredential = decodeMppCredential(authHeader)
-    if (!decodedCredential) return null
-    const { credential: decoded, payload } = decodedCredential
-
     // Validate common EVM fields before pure credential authentication.
     // BlueprinTEVM carries x402-equivalent token amounts and must cover the
     // same request ceiling as the X-Payment-Signature path.

@@ -105,11 +105,8 @@ export interface MemoryPaymentOperationsOptions {
 export class MemoryPaymentOperations implements PaymentOperations {
   readonly protocolVersion = PAYMENT_PROTOCOL_VERSION
   private readonly operations = new Map<string, PaymentOperation>()
-  private readonly claimFlights = new Map<string, Promise<PaymentOperation>>()
-  private readonly claimTokens = new Map<string, string>()
-  private readonly settleFlights = new Map<string, Promise<PaymentOperation>>()
-  private readonly releaseFlights = new Map<string, Promise<PaymentOperation>>()
-  private readonly reclaimFlights = new Map<string, Promise<PaymentOperation>>()
+  /** The settlement, release or recovery that is running for an operation. Later callers wait for it. */
+  private readonly flights = new Map<string, Promise<PaymentOperation>>()
   private readonly now: () => number
 
   constructor(private readonly options: MemoryPaymentOperationsOptions = {}) {
@@ -139,7 +136,9 @@ export class MemoryPaymentOperations implements PaymentOperations {
     if (expiresAt > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('payment expiry is too large')
     if (Number(expiresAt) <= this.now()) throw new Error('payment authorization has expired')
 
-    const operation: PaymentOperation = {
+    // The map write is synchronous. No second caller can observe a free nonce
+    // between the uniqueness check and ownership write.
+    const operation = this.store({
       protocolVersion: PAYMENT_PROTOCOL_VERSION,
       operationId,
       acquiredByRequestId: context.requestId,
@@ -150,44 +149,15 @@ export class MemoryPaymentOperations implements PaymentOperations {
       refundAmount: reservedAmount,
       expiresAt: Number(expiresAt),
       state: 'claiming',
+    })
+    // A failed callback leaves the `claiming` row. The external authorization may have
+    // committed before its acknowledgement was lost, so expiry recovery
+    // must own the decision to reclaim it.
+    await this.options.onClaim?.(operation)
+    if (this.operations.get(operationId)?.state !== 'claiming') {
+      throw new Error('payment claim ownership was reclaimed')
     }
-    // The map write is synchronous. No second caller can observe a free nonce
-    // between the uniqueness check and ownership write.
-    this.operations.set(operationId, operation)
-    const claimToken = globalThis.crypto.randomUUID()
-    this.claimTokens.set(operationId, claimToken)
-    const claim = (async () => {
-      try {
-        await this.options.onClaim?.(operation)
-        if (this.claimTokens.get(operationId) !== claimToken) {
-          throw new Error('payment claim ownership was reclaimed')
-        }
-        const current = this.operations.get(operationId)
-        if (!current || current.state !== 'claiming') {
-          throw new Error('payment claim ownership was lost')
-        }
-        const claimed = { ...current, state: 'claimed' as const }
-        this.operations.set(operationId, claimed)
-        return claimed
-      } catch (error) {
-        // Keep the durable `claiming` row. The external authorization may have
-        // committed before its acknowledgement was lost, so expiry recovery
-        // must own the decision to reclaim it.
-        throw error
-      } finally {
-        if (this.claimTokens.get(operationId) === claimToken) {
-          this.claimTokens.delete(operationId)
-        }
-      }
-    })()
-    this.claimFlights.set(operationId, claim)
-    try {
-      return await claim
-    } finally {
-      if (this.claimFlights.get(operationId) === claim) {
-        this.claimFlights.delete(operationId)
-      }
-    }
+    return this.store({ ...operation, state: 'claimed' })
   }
 
   async settlePayment(
@@ -201,39 +171,19 @@ export class MemoryPaymentOperations implements PaymentOperations {
     }
     if (current.state === 'settling') {
       if (current.settledAmount !== input.amount) throw new Error('payment operation has a different pending settlement')
-      const flight = this.settleFlights.get(current.operationId)
-      if (flight) return flight
-      const reclaimFlight = this.reclaimFlights.get(current.operationId)
-      if (reclaimFlight) return reclaimFlight
-      const recovery = this.recoverSettlement(current, input)
-      this.settleFlights.set(current.operationId, recovery)
-      try {
-        return await recovery
-      } finally {
-        if (this.settleFlights.get(current.operationId) === recovery) {
-          this.settleFlights.delete(current.operationId)
-        }
-      }
-    } else if (current.state !== 'claimed' && current.state !== 'executing' && current.state !== 'retained') {
+      return this.flights.get(current.operationId) ?? this.recoverSettlement(current)
+    }
+    if (current.state !== 'claimed' && current.state !== 'executing' && current.state !== 'retained') {
       throw new Error(`cannot settle payment in state ${current.state}`)
     }
     validateSettlement(current, input)
-    const settling = {
+    const settling = this.store({
       ...current,
-      state: 'settling' as const,
+      state: 'settling',
       settledAmount: input.amount,
       refundAmount: current.reservedAmount - input.amount,
-    }
-    this.operations.set(current.operationId, settling)
-    const flight = this.runSettlement(settling, input)
-    this.settleFlights.set(current.operationId, flight)
-    try {
-      return await flight
-    } finally {
-      if (this.settleFlights.get(current.operationId) === flight) {
-        this.settleFlights.delete(current.operationId)
-      }
-    }
+    })
+    return this.finish(settling, 'settled', () => this.options.onSettle?.(settling, input))
   }
 
   async beginPaymentExecution(operation: PaymentOperation): Promise<PaymentOperation> {
@@ -242,13 +192,7 @@ export class MemoryPaymentOperations implements PaymentOperations {
     if (current.state !== 'claimed') {
       throw new Error(`cannot begin payment execution in state ${current.state}`)
     }
-    const executing = {
-      ...current,
-      state: 'executing' as const,
-      executionStartedAt: this.now(),
-    }
-    this.operations.set(current.operationId, executing)
-    return executing
+    return this.store({ ...current, state: 'executing', executionStartedAt: this.now() })
   }
 
   async retainPayment(operation: PaymentOperation, reason: string): Promise<PaymentOperation> {
@@ -259,20 +203,14 @@ export class MemoryPaymentOperations implements PaymentOperations {
     if (current.state !== 'claimed' && current.state !== 'executing') {
       throw new Error(`cannot retain payment in state ${current.state}`)
     }
-    const retained = {
-      ...current,
-      state: 'retained' as const,
-      retentionReason: reason,
-    }
-    this.operations.set(current.operationId, retained)
-    return retained
+    return this.store({ ...current, state: 'retained', retentionReason: reason })
   }
 
   async releasePayment(operation: PaymentOperation, reason: string): Promise<PaymentOperation> {
     const current = this.requireCurrent(operation)
     if (current.state === 'released') return current
     if (current.state === 'releasing') {
-      const flight = this.releaseFlights.get(current.operationId)
+      const flight = this.flights.get(current.operationId)
       if (flight) return flight
       const recovered = await this.reclaimPayment(current.operationId)
       if (recovered.state === 'not-found') {
@@ -283,9 +221,8 @@ export class MemoryPaymentOperations implements PaymentOperations {
     if (current.state !== 'claimed' && current.state !== 'executing') {
       throw new Error(`cannot release payment in state ${current.state}`)
     }
-    const releasing = { ...current, state: 'releasing' as const }
-    this.operations.set(current.operationId, releasing)
-    return this.runRelease(releasing, reason)
+    const releasing = this.store({ ...current, state: 'releasing' })
+    return this.finish(releasing, 'released', () => this.options.onRelease?.(releasing, reason))
   }
 
   async reclaimPayment(operationId: string): Promise<PaymentOperationRecoveryResult> {
@@ -301,127 +238,49 @@ export class MemoryPaymentOperations implements PaymentOperations {
     if (current.state === 'executing' || current.state === 'retained') {
       throw new Error(`cannot reclaim payment in state ${current.state} without a usage receipt`)
     }
-    if (current.state === 'settling') {
-      const flight = this.settleFlights.get(operationId)
-      if (flight) return flight
-      const recoveryFlight = this.reclaimFlights.get(operationId)
-      if (recoveryFlight) return recoveryFlight
-      const recovery = this.recoverSettlement(current, {
-        amount: current.settledAmount,
-        totalCostUsd: 0,
-        basis: 'usage-receipt',
-        usage: {
-          inputTokens: 0,
-          outputTokens: 0,
-          reasoningTokens: 0,
-          toolTokens: 0,
-          toolCallCount: 0,
-          providerCostUsd: 0,
-          budgetEnforced: true,
-        },
-      })
-      this.reclaimFlights.set(operationId, recovery)
-      try {
-        return await recovery
-      } finally {
-        if (this.reclaimFlights.get(operationId) === recovery) this.reclaimFlights.delete(operationId)
-      }
-    }
+    const flight = this.flights.get(operationId)
+    if (current.state === 'settling') return flight ?? this.recoverSettlement(current)
     if (current.state === 'releasing') {
       if (!this.options.onReclaim) throw new Error('payment release recovery is not configured')
-      const releaseFlight = this.releaseFlights.get(operationId)
-      if (releaseFlight) return releaseFlight
-      const flight = this.reclaimFlights.get(operationId)
-      if (flight) return flight
-      const recovery = this.runReclaim(current, 'released')
-      this.reclaimFlights.set(operationId, recovery)
-      try {
-        return await recovery
-      } finally {
-        if (this.reclaimFlights.get(operationId) === recovery) this.reclaimFlights.delete(operationId)
-      }
+      return flight ?? this.finish(current, 'released', () => this.options.onReclaim?.(current))
     }
     if (current.state !== 'claiming' && current.state !== 'claimed' && current.state !== 'reclaimable') {
       throw new Error(`cannot reclaim payment in state ${current.state}`)
     }
-    const flight = this.reclaimFlights.get(operationId)
     if (flight) return flight
     if (current.expiresAt > this.now()) throw new Error('payment operation has not expired')
-    if (current.state === 'claiming') {
-      // Invalidate the live claim before starting recovery. Its callback may
-      // still finish, but it can no longer promote the operation to claimed.
-      this.claimTokens.delete(operationId)
-    }
-    const reclaimable = { ...current, state: 'reclaimable' as const }
-    this.operations.set(operationId, reclaimable)
-    const recovery = this.runReclaim(reclaimable, 'reclaimed')
-    this.reclaimFlights.set(operationId, recovery)
-    try {
-      return await recovery
-    } finally {
-      if (this.reclaimFlights.get(operationId) === recovery) this.reclaimFlights.delete(operationId)
-    }
+    // A claim whose callback is still running can no longer promote the operation once this state is stored.
+    const reclaimable = this.store({ ...current, state: 'reclaimable' })
+    return this.finish(reclaimable, 'reclaimed', () => this.options.onReclaim?.(reclaimable))
   }
 
-  private async runSettlement(
-    settling: PaymentOperation,
-    input: PaymentSettlementInput,
-  ): Promise<PaymentOperation> {
-    await this.options.onSettle?.(settling, input)
-    const settled = {
-      ...settling,
-      state: 'settled' as const,
-      settledAmount: input.amount,
-      refundAmount: settling.reservedAmount - input.amount,
-    }
-    this.operations.set(settling.operationId, settled)
-    return settled
-  }
-
-  private async recoverSettlement(
-    settling: PaymentOperation,
-    input: PaymentSettlementInput,
-  ): Promise<PaymentOperation> {
+  /** Ask the host what became of a settlement whose acknowledgement was lost. */
+  private async recoverSettlement(settling: PaymentOperation): Promise<PaymentOperation> {
     if (!this.options.onReclaim) throw new Error('payment settlement recovery is not configured')
-    await this.options.onReclaim(settling)
-    const settled = {
-      ...settling,
-      state: 'settled' as const,
-      settledAmount: input.amount,
-      refundAmount: settling.reservedAmount - input.amount,
-    }
-    this.operations.set(settling.operationId, settled)
-    return settled
+    return this.finish(settling, 'settled', () => this.options.onReclaim?.(settling))
   }
 
-  private async runReclaim(
+  /** Run the host's side of a step once and store its end. A step that fails keeps its state for recovery. */
+  private async finish(
     operation: PaymentOperation,
-    finalState: 'released' | 'reclaimed',
-  ): Promise<PaymentOperation> {
-    await this.options.onReclaim?.(operation)
-    const recovered = { ...operation, state: finalState as PaymentOperationState }
-    this.operations.set(operation.operationId, recovered)
-    return recovered
-  }
-
-  private async runRelease(
-    releasing: PaymentOperation,
-    reason: string,
+    state: 'settled' | 'released' | 'reclaimed',
+    effect: () => Promise<void> | undefined,
   ): Promise<PaymentOperation> {
     const flight = (async () => {
-      await this.options.onRelease?.(releasing, reason)
-      const released = { ...releasing, state: 'released' as const }
-      this.operations.set(releasing.operationId, released)
-      return released
+      await effect()
+      return this.store({ ...operation, state })
     })()
-    this.releaseFlights.set(releasing.operationId, flight)
+    this.flights.set(operation.operationId, flight)
     try {
       return await flight
     } finally {
-      if (this.releaseFlights.get(releasing.operationId) === flight) {
-        this.releaseFlights.delete(releasing.operationId)
-      }
+      this.flights.delete(operation.operationId)
     }
+  }
+
+  private store(operation: PaymentOperation): PaymentOperation {
+    this.operations.set(operation.operationId, operation)
+    return operation
   }
 
   get(operationId: string): PaymentOperation | undefined {

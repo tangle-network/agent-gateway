@@ -1,20 +1,17 @@
 /**
  * A2A JSON-RPC method dispatcher. Both `message/send` and `message/stream`
- * route through the shared `authenticateAndGuard` + `dispatchSandboxStream`
+ * route through the shared `authenticateAndGuard` + `dispatchDetachedSandboxStreamRich`
  * + `settleAndRecord` pipeline so every protocol surface gets the same
  * payment, rate-limit, injection, and authorization guarantees.
  *
  * State the dispatcher owns:
  *   - the task store (durable record of every task we accepted)
  *   - an in-process map of active AbortControllers so `tasks/cancel` can
- *     interrupt a still-running `dispatchSandboxStream`
+ *     interrupt a still-running `dispatchDetachedSandboxStreamRich`
  */
 
 import type { Context } from 'hono'
-import {
-  ApiKeyRequestClaimUnavailableError,
-  ApiKeyRequestLimitExceededError,
-} from '../api-keys'
+import { apiKeyClaimRefusal } from '../claim-failure'
 import {
   type AuthorizedRequest,
   type GatewayState,
@@ -320,7 +317,11 @@ async function claimTaskPayment(
       },
     })
   } catch (claimError) {
-    const apiKeyFailure = apiKeyClaimFailureResponse(c, req, authz, claimError)
+    const refusal = apiKeyClaimRefusal(authz, claimError)
+    const apiKeyFailure = refusal && c.json(
+      fail(req.id, A2A_ERROR_CODES.INTERNAL_ERROR, refusal.message),
+      { status: refusal.status, headers: refusal.headers },
+    )
     if (apiKeyFailure && !paymentFailureTask) {
       // This task id has not left the request yet, and API-key admission owns
       // no payment recovery state. Do not retain one task per rejected call.
@@ -403,43 +404,6 @@ async function claimTaskPayment(
       fail(req.id, A2A_ERROR_CODES.INVALID_PARAMS, `task '${task.id}' changed during payment confirmation`),
     )
   }
-}
-
-function apiKeyClaimFailureResponse(
-  c: Context,
-  req: JSONRPCRequest,
-  authz: AuthorizedRequest,
-  error: unknown,
-): Response | undefined {
-  if (error instanceof ApiKeyRequestLimitExceededError) {
-    const resetAt = error.claim.reason === 'daily'
-      ? error.claim.dailyResetAt
-      : error.claim.minuteResetAt
-    const retryAfterSeconds = Math.max(1, Math.ceil((resetAt - Date.now()) / 1_000))
-    return c.json(
-      fail(
-        req.id,
-        A2A_ERROR_CODES.INTERNAL_ERROR,
-        `API key ${error.claim.reason} request limit exceeded`,
-      ),
-      {
-        status: 429,
-        headers: {
-          'Retry-After': String(retryAfterSeconds),
-          'X-Request-Id': authz.requestId,
-          'X-RateLimit-Remaining': String(error.claim.minuteRemaining),
-          'X-RateLimit-Daily-Remaining': String(error.claim.dailyRemaining),
-        },
-      },
-    )
-  }
-  if (error instanceof ApiKeyRequestClaimUnavailableError) {
-    return c.json(
-      fail(req.id, A2A_ERROR_CODES.INTERNAL_ERROR, 'API key request limits are unavailable'),
-      { status: 503, headers: { 'X-Request-Id': authz.requestId } },
-    )
-  }
-  return undefined
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────

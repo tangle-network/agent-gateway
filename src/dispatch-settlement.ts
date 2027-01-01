@@ -1,4 +1,6 @@
-import { type GatewayObserver, type RequestContext } from './observer'
+import { errorText } from './error-text'
+import type { GatewayObserver } from './observer'
+import { requestContext } from './request-log'
 import { actualX402Amount, billableTokenCount } from './dispatch-pricing'
 import {
   assertX402V1SettlementSafe,
@@ -10,7 +12,7 @@ import type {
   AuthorizedRequest,
   SettleAndRecordOptions,
 } from './dispatch-types'
-import type { AgentMeta, GatewayConfig, SandboxUsageReceipt } from './types'
+import type { GatewayConfig, SandboxUsageReceipt } from './types'
 
 /**
  * Record usage, settle payment, and invoke the observer. Both wire formats
@@ -18,13 +20,13 @@ import type { AgentMeta, GatewayConfig, SandboxUsageReceipt } from './types'
  * per request regardless of protocol.
  */
 export async function settleAndRecord(
-  agent: AgentMeta,
   authz: AuthorizedRequest,
   usage: SandboxUsageReceipt,
   config: GatewayConfig,
   obs: GatewayObserver | undefined,
   options: SettleAndRecordOptions = {},
 ): Promise<void> {
+  const { agent } = authz
   assertX402V1SettlementSafe(authz, config)
   const settlementBasis = options.settlementBasis ?? 'usage-receipt'
   await markRecoverySettling(authz, usage, settlementBasis, config)
@@ -52,11 +54,8 @@ export async function settleAndRecord(
     durationMs: Date.now() - authz.startMs,
     settlementBasis,
   }
-  const ctx: RequestContext = {
-    requestId: authz.requestId,
-    agentSlug: agent.slug,
-    startMs: authz.startMs,
-  }
+  const ctx = requestContext(authz)
+  const durable = authz.paymentOperation !== undefined && config.x402.paymentOperations !== undefined
   try {
     if (authz.paymentOperation && config.x402.paymentOperations) {
       const amount = options.paymentAmount ?? actualX402Amount(
@@ -82,42 +81,29 @@ export async function settleAndRecord(
           { amount, totalCostUsd: totalCost, usage, basis: settlementBasis },
         )
       }
-      // Durable settlement happens first. If attribution storage is
-      // unavailable, recovery must never refund delivered work.
-      if (!options.usageAlreadyRecorded) {
-        await config.recordUsage(usageEvent)
-        await options.onUsageRecorded?.()
-        await markRecoveryUsageRecorded(authz, config)
-      }
-    } else if (authz.mppChargeOperation) {
-      // Generic MPP charge methods confirm before the response. Finalization
-      // records attribution only; it never invokes the legacy settlement hook.
-      if (!options.usageAlreadyRecorded) {
-        await config.recordUsage(usageEvent)
-        await options.onUsageRecorded?.()
-        await markRecoveryUsageRecorded(authz, config)
-      }
-    } else {
-      // Legacy adapters retain attribution-before-charge because their
-      // settlement callback may resolve that usage row.
-      if (!options.usageAlreadyRecorded) {
-        await config.recordUsage(usageEvent)
-        await options.onUsageRecorded?.()
-      }
-      if (config.settlePayment) {
-        await config.settlePayment(
-          {
-            method: authz.paymentMethod,
-            consumerId: authz.consumerId,
-            requestId: authz.requestId,
-          },
-          totalCost,
-        )
-      }
+    }
+    // A durable settlement happened first: if attribution storage is unavailable,
+    // recovery must never refund delivered work. Legacy adapters get attribution before
+    // the charge, because their settlement callback may resolve that usage row.
+    if (!options.usageAlreadyRecorded) {
+      await config.recordUsage(usageEvent)
+      await options.onUsageRecorded?.()
+      await markRecoveryUsageRecorded(authz, config)
+    }
+    // Generic MPP charge methods confirm before the response, so nothing is left to charge.
+    if (!durable && !authz.mppChargeOperation) {
+      await config.settlePayment?.(
+        {
+          method: authz.paymentMethod,
+          consumerId: authz.consumerId,
+          requestId: authz.requestId,
+        },
+        totalCost,
+      )
     }
     await markRecoveryReconciled(authz, config)
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
+    const msg = errorText(err)
     console.error(`[agent-gateway] settlement failed for ${authz.consumerId}: ${msg}`)
     await obs?.onSettlementError?.(ctx, {
       consumerId: authz.consumerId,
@@ -129,11 +115,6 @@ export async function settleAndRecord(
   try {
     await obs?.onRequestComplete?.(ctx, usageEvent)
   } catch (error) {
-    console.error(
-      `[agent-gateway] completion observer failed for ${authz.requestId}:`,
-      error instanceof Error ? error.message : String(error),
-    )
+    console.error(`[agent-gateway] completion observer failed for ${authz.requestId}:`, errorText(error))
   }
 }
-
-export type { SettleAndRecordOptions }

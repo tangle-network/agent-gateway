@@ -1,27 +1,22 @@
 import type { Context } from 'hono'
 
 import { isChatMessageArray } from './chat-input'
+import { mppChallenge, mppMethod, refuse } from './chat-refusal'
 import { filterConsumerMessagesStrict } from './filter'
 import { type RequestContext, generateRequestId } from './observer'
-import { type GatewayState, type AuthorizedRequest } from './dispatch-types'
+import type { AuthorizedRequest, GatewayState } from './dispatch-types'
 import {
   initialInputQuote,
   resolveAuthorizedInputQuote,
 } from './dispatch-input-bound'
 import { checkRateLimit } from './rate-limit'
-import type {
-  ApiKeyInfo,
-  ChatMessage,
-  GatewayConfig,
-  PaymentMethod,
-} from './types'
+import type { ChatMessage, GatewayConfig } from './types'
 import {
+  decodeMppCredential,
   defaultVerifyApiKey,
   isApiKeyAuthEnabled,
   isMppAuthEnabled,
   isX402AuthEnabled,
-  mppPaymentPayload,
-  mppPaymentCredential,
   verifyMppCredential,
   verifyX402,
 } from './verify'
@@ -61,46 +56,30 @@ export async function authenticateAndGuard(
   const ctx: RequestContext = { requestId, agentSlug: slug, startMs }
   await state.obs?.onRequestStart?.(ctx)
 
+  const identified = { 'X-Request-Id': requestId }
+  const invalid = (message: string, code?: string) =>
+    refuse(c, 400, { message, type: 'invalid_request', ...(code ? { code } : {}) }, identified)
+
   let threadId: string | undefined
   if (config.conversationMode === 'thread') {
     const headerThreadId = c.req.header('X-Tangle-Thread-Id')?.trim()
-    const requestedContextThreadId = typeof requestedThreadId === 'string'
-      ? requestedThreadId.trim()
-      : undefined
-    if (
-      headerThreadId &&
-      requestedContextThreadId &&
-      headerThreadId !== requestedContextThreadId
-    ) {
-      return c.json(
-        { error: { message: 'Thread identity does not match A2A context', type: 'invalid_request' } },
-        { status: 400, headers: { 'X-Request-Id': requestId } },
-      )
+    const contextThreadId = typeof requestedThreadId === 'string' ? requestedThreadId.trim() : undefined
+    if (headerThreadId && contextThreadId && headerThreadId !== contextThreadId) {
+      return invalid('Thread identity does not match A2A context')
     }
-    const requestedThread = headerThreadId || requestedContextThreadId
+    const requestedThread = headerThreadId || contextThreadId
     if (requestedThread && !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(requestedThread)) {
-      return c.json(
-        { error: { message: 'Invalid X-Tangle-Thread-Id', type: 'invalid_request' } },
-        { status: 400, headers: { 'X-Request-Id': requestId } },
-      )
+      return invalid('Invalid X-Tangle-Thread-Id')
     }
     threadId = requestedThread || requestId
   }
 
   const agent = await config.resolveAgent(slug)
   if (!agent || !agent.enabled) {
-    return c.json({ error: { message: 'Agent not found', type: 'not_found' } }, 404)
+    return refuse(c, 404, { message: 'Agent not found', type: 'not_found' }, identified)
   }
   if (!isChatMessageArray(messages)) {
-    return c.json(
-      {
-        error: {
-          message: 'messages must be a non-empty array of role/content objects',
-          type: 'invalid_request',
-        },
-      },
-      400,
-    )
+    return invalid('messages must be a non-empty array of role/content objects')
   }
 
   const maxOutputTokens = requestedMaxOutputTokens ?? state.defaultOutputTokens
@@ -109,16 +88,7 @@ export async function authenticateAndGuard(
     maxOutputTokens <= 0 ||
     maxOutputTokens > state.maxOutputTokens
   ) {
-    return c.json(
-      {
-        error: {
-          message: `max_tokens must be an integer between 1 and ${state.maxOutputTokens}`,
-          type: 'invalid_request',
-          code: 'invalid_max_tokens',
-        },
-      },
-      400,
-    )
+    return invalid(`max_tokens must be an integer between 1 and ${state.maxOutputTokens}`, 'invalid_max_tokens')
   }
 
   // Quote a conservative input bound plus every hidden provider cost before
@@ -136,36 +106,132 @@ export async function authenticateAndGuard(
   const userMessage = config.conversationMode === 'thread'
     ? userMessages[userMessages.length - 1]?.content ?? ''
     : userMessages.map((m) => m.content).join('\n\n')
-  if (!userMessage) {
-    return c.json(
-      { error: { message: 'No user message provided', type: 'invalid_request' } },
-      400,
-    )
+  if (!userMessage) return invalid('No user message provided')
+
+  const quoted = { agent, messages: filtered, maxOutputTokens }
+  const initialQuote = initialInputQuote(c, config, state, quoted)
+  if (initialQuote instanceof Response) return initialQuote
+
+  const caller = await identifyCaller(c, slug, config, state, ctx, maxOutputTokens, initialQuote.requiredPaymentAmount)
+  if (caller instanceof Response) return caller
+  const { consumerId, paymentMethod, keyInfo } = caller
+
+  // Rate limit.
+  const effectiveRateLimit = keyInfo?.rateLimitPerMinute
+    ? { limit: keyInfo.rateLimitPerMinute, windowSeconds: 60 }
+    : state.globalRateLimit
+  const rl = await checkRateLimit(consumerId, effectiveRateLimit, state.rateLimitStore)
+  if (!rl.allowed) {
+    const retryAfterSeconds = rl.retryAfterSeconds ?? 60
+    await state.obs?.onRateLimited?.(ctx, { consumerId, retryAfterSeconds })
+    return refuse(c, 429, {
+      message: 'Rate limit exceeded',
+      type: 'rate_limit_error',
+      retry_after: rl.retryAfterSeconds,
+    }, { 'Retry-After': String(retryAfterSeconds), ...identified })
   }
 
-  const initialQuote = initialInputQuote(c, agent, config, state, maxOutputTokens, filtered)
-  if (initialQuote instanceof Response) return initialQuote
-  let { executionBudget, requiredPaymentAmount } = initialQuote
+  // Reject or report injection only after authentication so observer events
+  // retain the authenticated consumer identity.
+  if (injectionWarnings.length > 0) {
+    await state.obs?.onInjectionDetected?.(ctx, {
+      consumerId,
+      patterns: injectionWarnings,
+      blocked: !!config.blockInjection,
+    })
+    if (config.blockInjection) {
+      return refuse(c, 400, {
+        message: 'Request rejected: potential prompt injection detected',
+        type: 'content_policy_violation',
+      }, identified)
+    }
+  }
 
-  // Payment / auth.
+  const decision = await config.authorizeConsumer(agent, {
+    method: paymentMethod,
+    consumerId,
+    keyId: keyInfo?.keyId,
+    ownerId: keyInfo?.ownerId,
+    requestId,
+    ...(threadId ? { threadId } : {}),
+  })
+  if (decision?.allow !== true) {
+    return refuse(c, 403, {
+      message: decision?.allow === false ? decision.reason : 'Invalid consumer authorization decision',
+      type: 'authorization_denied',
+      code: decision?.allow === false ? decision.code : 'invalid_authorization_decision',
+    }, identified)
+  }
+
+  const authorizedQuote = await resolveAuthorizedInputQuote(
+    c,
+    config,
+    state,
+    { ...quoted, ...caller, requestId, threadId },
+    initialQuote,
+  )
+  if (authorizedQuote instanceof Response) return authorizedQuote
+
+  return {
+    agent,
+    ...caller,
+    userMessage,
+    rateLimitRemaining: rl.remaining,
+    requestId,
+    messages: filtered,
+    ...(threadId ? { threadId } : {}),
+    startMs,
+    maxOutputTokens,
+    executionBudget: authorizedQuote.executionBudget,
+    requiredPaymentAmount: authorizedQuote.requiredPaymentAmount,
+  }
+}
+
+/** Who a request comes from and how it pays, as its headers prove. */
+export type Caller = Pick<
+  AuthorizedRequest,
+  | 'consumerId'
+  | 'paymentMethod'
+  | 'keyInfo'
+  | 'paymentPayload'
+  | 'paymentNonceKey'
+  | 'mppMethod'
+  | 'mppCredential'
+  | 'mppPaymentIdentity'
+>
+
+/** Check the payment or the API key of a request. Nothing is claimed or spent yet. */
+async function identifyCaller(
+  c: Context,
+  slug: string,
+  config: GatewayConfig,
+  state: GatewayState,
+  ctx: RequestContext,
+  maxOutputTokens: number,
+  requiredPaymentAmount: bigint,
+): Promise<Caller | Response> {
+  const identified = { 'X-Request-Id': ctx.requestId }
+  const reject = async (
+    method: AuthorizedRequest['paymentMethod'],
+    httpStatus: 401 | 402 | 403,
+    code: string,
+    error: Parameters<typeof refuse>[2],
+    headers: Record<string, string> = {},
+  ): Promise<Response> => {
+    await state.obs?.onAuthFailure?.(ctx, { method, code, httpStatus })
+    return refuse(c, httpStatus, error, { ...headers, ...identified })
+  }
+  const unauthenticated = (message: string, code?: string) =>
+    ({ message, type: 'authentication_error', ...(code ? { code } : {}) })
+
+  const x402Enabled = isX402AuthEnabled(config)
+  const mppEnabled = isMppAuthEnabled(config)
+  const keysEnabled = isApiKeyAuthEnabled(config)
   const spendAuthHeader = c.req.header('X-Payment-Signature')
   const authHeader = c.req.header('Authorization') ?? ''
-  let consumerId: string | null = null
-  let paymentMethod: PaymentMethod = 'none'
-  let keyInfo: ApiKeyInfo | null = null
-  let x402Payload: Record<string, unknown> | null = null
-  let paymentNonceKey: string | undefined
-  let mppMethod: string | undefined
-  let mppCredential: string | undefined
-  let mppPaymentIdentity: string | undefined
 
   if (spendAuthHeader) {
-    if (!isX402AuthEnabled(config)) {
-      return c.json(
-        { error: { message: 'x402 authentication is not configured', type: 'authentication_error' } },
-        { status: 401, headers: { 'X-Request-Id': requestId } },
-      )
-    }
+    if (!x402Enabled) return refuse(c, 401, unauthenticated('x402 authentication is not configured'), identified)
     const signer = await verifyX402(
       spendAuthHeader,
       config.x402,
@@ -174,32 +240,23 @@ export async function authenticateAndGuard(
       false,
     )
     if (!signer) {
-      await state.obs?.onAuthFailure?.(ctx, {
-        method: 'x402',
-        code: 'invalid_spend_auth',
-        httpStatus: 402,
-      })
-      return c.json(
-        {
-          error: {
-            message: 'Invalid X-Payment-Signature',
-            type: 'authentication_error',
-            code: 'invalid_spend_auth',
-            required_amount: requiredPaymentAmount.toString(),
-            currency_decimals: config.x402.currencyDecimals ?? 6,
-          },
-        },
-        {
-          status: 402,
-          headers: { 'X-Payment-Required': 'spendauth', 'X-Request-Id': requestId },
-        },
-      )
+      return reject('x402', 402, 'invalid_spend_auth', {
+        ...unauthenticated('Invalid X-Payment-Signature', 'invalid_spend_auth'),
+        required_amount: requiredPaymentAmount.toString(),
+        currency_decimals: config.x402.currencyDecimals ?? 6,
+      }, { 'X-Payment-Required': 'spendauth' })
     }
-    x402Payload = JSON.parse(spendAuthHeader) as Record<string, unknown>
-    paymentNonceKey = `${String(x402Payload.commitment).toLowerCase()}:${BigInt(String(x402Payload.nonce)).toString()}`
-    consumerId = signer
-    paymentMethod = 'x402'
-  } else if (isMppAuthEnabled(config) && authHeader.toLowerCase().startsWith('payment ')) {
+    const paymentPayload = JSON.parse(spendAuthHeader) as Record<string, unknown>
+    return {
+      consumerId: signer,
+      paymentMethod: 'x402',
+      keyInfo: null,
+      paymentPayload,
+      paymentNonceKey: `${String(paymentPayload.commitment).toLowerCase()}:${BigInt(String(paymentPayload.nonce)).toString()}`,
+    }
+  }
+
+  if (mppEnabled && authHeader.toLowerCase().startsWith('payment ')) {
     const authenticated = await verifyMppCredential(
       authHeader,
       config.mpp!,
@@ -208,245 +265,63 @@ export async function authenticateAndGuard(
       requiredPaymentAmount,
       false,
     )
-    if (!authenticated) {
-      const realm = config.mpp!.realm
-      const method = config.mpp!.method ?? 'blueprintevm'
-      await state.obs?.onAuthFailure?.(ctx, {
-        method: 'mpp',
-        code: 'invalid_mpp_credential',
-        httpStatus: 401,
-      })
-      return c.json(
-        {
-          error: {
-            message: 'Invalid Payment credential',
-            type: 'authentication_error',
-            code: 'invalid_mpp_credential',
-          },
-        },
-        {
-          status: 401,
-          headers: {
-            'WWW-Authenticate': `Payment realm="${realm}", method="${method}"`,
-            'X-Request-Id': requestId,
-          },
-        },
+    const decoded = decodeMppCredential(authHeader)
+    if (!authenticated || !decoded) {
+      return reject(
+        'mpp',
+        401,
+        'invalid_mpp_credential',
+        unauthenticated('Invalid Payment credential', 'invalid_mpp_credential'),
+        mppChallenge(config),
       )
     }
-    consumerId = authenticated.consumerId
-    paymentMethod = 'mpp'
-    mppMethod = authHeader.match(/^Payment\s+(\S+)\s+/i)?.[1]?.toLowerCase()
-    mppCredential = mppPaymentCredential(authHeader)
-    mppPaymentIdentity = authenticated.paymentIdentity
-    x402Payload = mppPaymentPayload(authHeader) ?? null
-    paymentNonceKey = authenticated.replayKey
-  } else if (authHeader.startsWith('Bearer ')) {
+    return {
+      consumerId: authenticated.consumerId,
+      paymentMethod: 'mpp',
+      keyInfo: null,
+      paymentPayload: decoded.payload,
+      paymentNonceKey: authenticated.replayKey,
+      mppMethod: decoded.method,
+      mppCredential: decoded.credential,
+      mppPaymentIdentity: authenticated.paymentIdentity,
+    }
+  }
+
+  if (authHeader.startsWith('Bearer ')) {
     const verify = config.verifyApiKey ?? (config.x402.demoMode ? defaultVerifyApiKey : null)
-    if (!verify || !isApiKeyAuthEnabled(config)) {
-      await state.obs?.onAuthFailure?.(ctx, {
-        method: 'apikey',
-        code: 'api_keys_not_configured',
-        httpStatus: 401,
-      })
-      return c.json(
-        { error: { message: 'API key authentication is not configured', type: 'authentication_error' } },
-        { status: 401, headers: { 'X-Request-Id': requestId } },
-      )
+    if (!verify || !keysEnabled) {
+      return reject('apikey', 401, 'api_keys_not_configured', unauthenticated('API key authentication is not configured'))
     }
-    const key = await verify(authHeader)
-    if (!key) {
-      await state.obs?.onAuthFailure?.(ctx, {
-        method: 'apikey',
-        code: 'invalid_api_key',
-        httpStatus: 401,
-      })
-      return c.json(
-        { error: { message: 'Invalid API key', type: 'authentication_error' } },
-        { status: 401, headers: { 'X-Request-Id': requestId } },
-      )
-    }
-    if (key.scopes && key.scopes.length > 0 && !key.scopes.includes(state.requiredScope)) {
-      await state.obs?.onAuthFailure?.(ctx, {
-        method: 'apikey',
+    const keyInfo = await verify(authHeader)
+    if (!keyInfo) return reject('apikey', 401, 'invalid_api_key', unauthenticated('Invalid API key'))
+    if (keyInfo.scopes && keyInfo.scopes.length > 0 && !keyInfo.scopes.includes(state.requiredScope)) {
+      return reject('apikey', 403, 'insufficient_scope', {
+        message: `API key missing required scope: ${state.requiredScope}`,
+        type: 'forbidden',
         code: 'insufficient_scope',
-        httpStatus: 403,
       })
-      return c.json(
-        {
-          error: {
-            message: `API key missing required scope: ${state.requiredScope}`,
-            type: 'forbidden',
-            code: 'insufficient_scope',
+    }
+    return { consumerId: keyInfo.consumerId, paymentMethod: 'apikey', keyInfo, paymentPayload: null }
+  }
+
+  const methods = [x402Enabled && 'x402', mppEnabled && 'mpp', keysEnabled && 'api_key'].filter(Boolean)
+  return reject('none', 402, 'payment_required', {
+    message: 'Payment required',
+    type: 'payment_required',
+    payment_methods: methods,
+    ...(x402Enabled
+      ? {
+          x402: {
+            operator: config.x402.operatorAddress,
+            chain_id: config.x402.chainId,
+            credits_address: config.x402.creditsAddress,
+            required_amount: requiredPaymentAmount.toString(),
+            currency_decimals: config.x402.currencyDecimals ?? 6,
+            max_output_tokens: maxOutputTokens,
           },
-        },
-        { status: 403, headers: { 'X-Request-Id': requestId } },
-      )
-    }
-    consumerId = key.consumerId
-    paymentMethod = 'apikey'
-    keyInfo = key
-  } else {
-    await state.obs?.onAuthFailure?.(ctx, {
-      method: 'none',
-      code: 'payment_required',
-      httpStatus: 402,
-    })
-    const methods: string[] = []
-    if (isX402AuthEnabled(config)) methods.push('x402')
-    if (isMppAuthEnabled(config)) methods.push('mpp')
-    if (isApiKeyAuthEnabled(config)) methods.push('api_key')
-    const headers: Record<string, string> = {
-      'X-Payment-Required': methods.join(', '),
-      'X-Request-Id': requestId,
-    }
-    if (isMppAuthEnabled(config) && config.mpp) {
-      headers['WWW-Authenticate'] =
-        `Payment realm="${config.mpp.realm}", method="${config.mpp.method ?? 'blueprintevm'}"`
-    }
-    return c.json(
-      {
-        error: {
-          message: 'Payment required',
-          type: 'payment_required',
-          payment_methods: methods,
-          ...(isX402AuthEnabled(config)
-            ? {
-                x402: {
-                  operator: config.x402.operatorAddress,
-                  chain_id: config.x402.chainId,
-                  credits_address: config.x402.creditsAddress,
-                  required_amount: requiredPaymentAmount.toString(),
-                  currency_decimals: config.x402.currencyDecimals ?? 6,
-                  max_output_tokens: maxOutputTokens,
-                },
-              }
-            : {}),
-          ...(isMppAuthEnabled(config) && config.mpp
-            ? { mpp: { realm: config.mpp.realm, method: config.mpp.method ?? 'blueprintevm' } }
-            : {}),
-          ...(isApiKeyAuthEnabled(config)
-            ? {
-                api_key: {
-                  purchase_url: apiKeyPurchaseUrl(config, slug),
-                },
-              }
-            : {}),
-        },
-      },
-      { status: 402, headers },
-    )
-  }
-
-  // Rate limit.
-  const effectiveRateLimit = keyInfo?.rateLimitPerMinute
-    ? { limit: keyInfo.rateLimitPerMinute, windowSeconds: 60 }
-    : state.globalRateLimit
-  const rl = await checkRateLimit(consumerId, effectiveRateLimit, state.rateLimitStore)
-  if (!rl.allowed) {
-    await state.obs?.onRateLimited?.(ctx, {
-      consumerId: consumerId,
-      retryAfterSeconds: rl.retryAfterSeconds ?? 60,
-    })
-    return c.json(
-      {
-        error: {
-          message: 'Rate limit exceeded',
-          type: 'rate_limit_error',
-          retry_after: rl.retryAfterSeconds,
-        },
-      },
-      {
-        status: 429,
-        headers: {
-          'Retry-After': String(rl.retryAfterSeconds ?? 60),
-          'X-Request-Id': requestId,
-        },
-      },
-    )
-  }
-
-  // Reject or report injection only after authentication so observer events
-  // retain the authenticated consumer identity.
-  if (injectionWarnings.length > 0) {
-    await state.obs?.onInjectionDetected?.(ctx, {
-      consumerId: consumerId,
-      patterns: injectionWarnings,
-      blocked: !!config.blockInjection,
-    })
-    if (config.blockInjection) {
-      return c.json(
-        {
-          error: {
-            message: 'Request rejected: potential prompt injection detected',
-            type: 'content_policy_violation',
-          },
-        },
-        { status: 400, headers: { 'X-Request-Id': requestId } },
-      )
-    }
-  }
-
-  const authz = await config.authorizeConsumer(agent, {
-    method: paymentMethod,
-    consumerId: consumerId,
-    keyId: keyInfo?.keyId,
-    ownerId: keyInfo?.ownerId,
-    requestId,
-    ...(threadId ? { threadId } : {}),
-  })
-  if (authz?.allow !== true) {
-    return c.json(
-      {
-        error: {
-          message: authz?.allow === false ? authz.reason : 'Invalid consumer authorization decision',
-          type: 'authorization_denied',
-          code: authz?.allow === false ? authz.code : 'invalid_authorization_decision',
-        },
-      },
-      { status: 403, headers: { 'X-Request-Id': requestId } },
-    )
-  }
-
-  const authorizedQuote = await resolveAuthorizedInputQuote(
-    c,
-    agent,
-    config,
-    state,
-    maxOutputTokens,
-    filtered,
-    requestId,
-    threadId,
-    consumerId,
-    paymentMethod,
-    keyInfo,
-    x402Payload,
-    mppMethod,
-    initialQuote,
-  )
-  if (authorizedQuote instanceof Response) return authorizedQuote
-  executionBudget = authorizedQuote.executionBudget
-  requiredPaymentAmount = authorizedQuote.requiredPaymentAmount
-
-  return {
-    agent,
-    consumerId,
-    paymentMethod,
-    keyInfo,
-    userMessage,
-    rateLimitRemaining: rl.remaining,
-    requestId,
-    messages: filtered,
-    ...(threadId ? { threadId } : {}),
-    startMs,
-    maxOutputTokens,
-    executionBudget,
-    requiredPaymentAmount,
-    paymentPayload: x402Payload,
-    paymentNonceKey,
-    mppMethod,
-    mppCredential,
-    mppPaymentIdentity,
-  }
+        }
+      : {}),
+    ...(mppEnabled ? { mpp: { realm: config.mpp!.realm, method: mppMethod(config) } } : {}),
+    ...(keysEnabled ? { api_key: { purchase_url: apiKeyPurchaseUrl(config, slug) } } : {}),
+  }, { 'X-Payment-Required': methods.join(', '), ...(mppEnabled ? mppChallenge(config) : {}) })
 }
-
-export type { AuthorizedRequest, GatewayState }

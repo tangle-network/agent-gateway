@@ -131,7 +131,7 @@ export function createAgentGateway(inputConfig: CreateAgentGatewayConfig) {
 
   // --- A2A protocol surface (Google Agent-to-Agent, JSON-RPC 2.0 + AgentCard) ---
   // Mounted alongside the OpenAI-compat routes so a single agent speaks both.
-  // Both surfaces share authenticateAndGuard + dispatchSandboxStream +
+  // Both surfaces share authenticateAndGuard + dispatchSandboxStreamRich +
   // settleAndRecord, so every security and billing guarantee applies uniformly
   // regardless of which protocol the caller used.
   if (config.a2a !== false) {
@@ -220,7 +220,7 @@ async function runChatTurn(
       }
     }
     if (!usage) throw new Error('sandbox did not provide a usage receipt')
-    await settleAndRecord(authz.agent, authz, usage, config, obs)
+    await settleAndRecord(authz, usage, config, obs)
     return { text, usage }
   } catch (error) {
     await reportRunError(obs, authz, error)

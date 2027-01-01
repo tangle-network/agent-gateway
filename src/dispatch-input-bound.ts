@@ -1,32 +1,31 @@
 import type { Context } from 'hono'
 
+import { mppChallenge, refuse } from './chat-refusal'
+import type { Caller } from './dispatch-authorization'
 import { maximumBillableInputTokens, requiredX402Amount } from './dispatch-pricing'
-import type { GatewayState } from './dispatch-types'
-import type {
-  AgentMeta,
-  ApiKeyInfo,
-  ChatMessage,
-  GatewayConfig,
-  PaymentMethod,
-  SandboxExecutionBudget,
-} from './types'
+import type { AuthorizedRequest, GatewayState } from './dispatch-types'
+import type { ChatMessage, GatewayConfig, SandboxExecutionBudget } from './types'
 import { isX402AuthEnabled } from './verify'
 
-export interface InputQuote {
+/** What a quote is about. */
+interface QuotedRequest extends Pick<AuthorizedRequest, 'agent' | 'maxOutputTokens'> {
+  messages: ChatMessage[]
+}
+
+interface InputQuote {
   messageInputBound: number
-  maxInputTokens: number
   executionBudget: SandboxExecutionBudget
   requiredPaymentAmount: bigint
 }
 
 function quote(
-  agent: AgentMeta,
+  c: Context,
   config: GatewayConfig,
   state: GatewayState,
-  maxOutputTokens: number,
+  { agent, maxOutputTokens }: QuotedRequest,
   inputTokens: number,
   messageInputBound: number,
-): InputQuote {
+): InputQuote | Response {
   const maxProviderCostUsd = state.maxProviderCostUsd ??
     (inputTokens + maxOutputTokens) * agent.pricePerTokenUsd
   const executionBudget: SandboxExecutionBudget = {
@@ -37,87 +36,44 @@ function quote(
     maxToolCalls: state.maxToolCalls,
     maxProviderCostUsd,
   }
-  const requiredPaymentAmount = requiredX402Amount(
-    agent.pricePerTokenUsd,
-    inputTokens,
-    maxOutputTokens,
-    config.x402.currencyDecimals,
-    state.maxReasoningTokens,
-    state.maxToolTokens,
-    maxProviderCostUsd,
-  )
-  return {
-    messageInputBound,
-    maxInputTokens: inputTokens,
-    executionBudget,
-    requiredPaymentAmount,
+  try {
+    const requiredPaymentAmount = requiredX402Amount(
+      agent.pricePerTokenUsd,
+      inputTokens,
+      maxOutputTokens,
+      config.x402.currencyDecimals,
+      state.maxReasoningTokens,
+      state.maxToolTokens,
+      maxProviderCostUsd,
+    )
+    return { messageInputBound, executionBudget, requiredPaymentAmount }
+  } catch {
+    return unavailable(c, 'Agent payment configuration is invalid', 'invalid_payment_configuration')
   }
 }
 
-function invalidBound(c: Context, message: string): Response {
-  return c.json(
-    {
-      error: {
-        message,
-        type: 'server_error',
-        code: 'invalid_input_token_bound',
-      },
-    },
-    503,
-  )
-}
-
-function invalidPaymentConfiguration(c: Context): Response {
-  return c.json(
-    {
-      error: {
-        message: 'Agent payment configuration is invalid',
-        type: 'server_error',
-        code: 'invalid_payment_configuration',
-      },
-    },
-    503,
-  )
-}
-
-function unavailableBound(c: Context): Response {
-  return c.json(
-    {
-      error: {
-        message: 'Agent input token bound is unavailable',
-        type: 'server_error',
-        code: 'input_token_bound_unavailable',
-      },
-    },
-    503,
-  )
+function unavailable(c: Context, message: string, code = 'invalid_input_token_bound'): Response {
+  return refuse(c, 503, { message, type: 'server_error', code })
 }
 
 export function initialInputQuote(
   c: Context,
-  agent: AgentMeta,
   config: GatewayConfig,
   state: GatewayState,
-  maxOutputTokens: number,
-  messages: ChatMessage[],
+  request: QuotedRequest,
 ): InputQuote | Response {
-  const messageInputBound = maximumBillableInputTokens(agent, messages)
+  const messageInputBound = maximumBillableInputTokens(request.agent, request.messages)
   const staticInputBound = config.unauthenticatedInputTokenBound
   if (
     staticInputBound !== undefined &&
     (!Number.isSafeInteger(staticInputBound) || staticInputBound < 0)
   ) {
-    return invalidBound(c, 'Agent unauthenticated input token bound is invalid')
+    return unavailable(c, 'Agent unauthenticated input token bound is invalid')
   }
   if (config.inputTokenBound && isX402AuthEnabled(config) && staticInputBound === undefined) {
-    return invalidBound(c, 'Agent input token bound requires an unauthenticated conservative bound')
+    return unavailable(c, 'Agent input token bound requires an unauthenticated conservative bound')
   }
-  const maxInputTokens = Math.max(messageInputBound, staticInputBound ?? 0)
-  try {
-    return quote(agent, config, state, maxOutputTokens, maxInputTokens, messageInputBound)
-  } catch {
-    return invalidPaymentConfiguration(c)
-  }
+  return quote(c, config, state, request, Math.max(messageInputBound, staticInputBound ?? 0), messageInputBound)
 }
 
 function paymentAmount(payload: Record<string, unknown> | null): bigint | undefined {
@@ -132,22 +88,14 @@ function paymentAmount(payload: Record<string, unknown> | null): bigint | undefi
 
 export async function resolveAuthorizedInputQuote(
   c: Context,
-  agent: AgentMeta,
   config: GatewayConfig,
   state: GatewayState,
-  maxOutputTokens: number,
-  messages: ChatMessage[],
-  requestId: string,
-  threadId: string | undefined,
-  consumerId: string,
-  paymentMethod: PaymentMethod,
-  keyInfo: ApiKeyInfo | null,
-  paymentPayload: Record<string, unknown> | null,
-  mppMethod: string | undefined,
+  request: QuotedRequest & Caller & Pick<AuthorizedRequest, 'requestId' | 'threadId'>,
   initial: InputQuote,
 ): Promise<InputQuote | Response> {
   if (!config.inputTokenBound) return initial
 
+  const { agent, messages, requestId, threadId, consumerId, paymentMethod, keyInfo } = request
   let configuredBound: number
   try {
     configuredBound = await config.inputTokenBound({
@@ -161,51 +109,31 @@ export async function resolveAuthorizedInputQuote(
       ...(keyInfo?.ownerId ? { ownerId: keyInfo.ownerId } : {}),
     })
   } catch {
-    return unavailableBound(c)
+    return unavailable(c, 'Agent input token bound is unavailable', 'input_token_bound_unavailable')
   }
   if (!Number.isSafeInteger(configuredBound) || configuredBound < initial.messageInputBound) {
-    return invalidBound(c, 'Agent input token bound is invalid')
+    return unavailable(c, 'Agent input token bound is invalid')
   }
 
-  let resolved: InputQuote
-  try {
-    resolved = quote(
-      agent,
-      config,
-      state,
-      maxOutputTokens,
-      configuredBound,
-      initial.messageInputBound,
-    )
-  } catch {
-    return invalidPaymentConfiguration(c)
-  }
+  const resolved = quote(c, config, state, request, configuredBound, initial.messageInputBound)
+  if (resolved instanceof Response) return resolved
 
   const requiresAmountCheck = paymentMethod === 'x402' ||
-    (paymentMethod === 'mpp' && mppMethod === 'blueprintevm')
+    (paymentMethod === 'mpp' && request.mppMethod === 'blueprintevm')
   if (!requiresAmountCheck) return resolved
 
-  const signedAmount = paymentAmount(paymentPayload)
+  const signedAmount = paymentAmount(request.paymentPayload)
   if (signedAmount !== undefined && signedAmount >= resolved.requiredPaymentAmount) return resolved
 
-  const headers: Record<string, string> = { 'X-Request-Id': requestId }
-  if (paymentMethod === 'x402') {
-    headers['X-Payment-Required'] = 'spendauth'
-  } else if (config.mpp) {
-    headers['WWW-Authenticate'] =
-      `Payment realm="${config.mpp.realm}", method="${config.mpp.method ?? 'blueprintevm'}"`
-  }
-  return c.json(
-    {
-      error: {
-        message: 'Payment does not cover the complete provider input bound',
-        type: 'payment_required',
-        code: 'insufficient_payment',
-        required_amount: resolved.requiredPaymentAmount.toString(),
-        currency_decimals: config.x402.currencyDecimals ?? 6,
-        max_output_tokens: maxOutputTokens,
-      },
-    },
-    { status: 402, headers },
-  )
+  return refuse(c, 402, {
+    message: 'Payment does not cover the complete provider input bound',
+    type: 'payment_required',
+    code: 'insufficient_payment',
+    required_amount: resolved.requiredPaymentAmount.toString(),
+    currency_decimals: config.x402.currencyDecimals ?? 6,
+    max_output_tokens: request.maxOutputTokens,
+  }, {
+    'X-Request-Id': requestId,
+    ...(paymentMethod === 'x402' ? { 'X-Payment-Required': 'spendauth' } : mppChallenge(config)),
+  })
 }

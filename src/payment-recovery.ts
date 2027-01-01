@@ -193,6 +193,18 @@ export async function updateOwnedPaymentRecovery(
   throw new Error(`payment recovery record ${id} changed too many times`)
 }
 
+/** The last state of a row. Nobody owns it and no worker looks at it again. */
+export function reconciledRecovery(record: PaymentRecoveryRecord, now: number): PaymentRecoveryRecord {
+  return {
+    ...record,
+    state: 'reconciled',
+    lease: undefined,
+    lastError: undefined,
+    nextAttemptAt: Number.MAX_SAFE_INTEGER,
+    reconciledAt: now,
+  }
+}
+
 const PAYMENT_RECOVERY_TRANSITIONS: Record<PaymentRecoveryState, ReadonlySet<PaymentRecoveryState>> = {
   claiming: new Set(['claiming', 'claimed', 'releasing', 'reconciled']),
   claimed: new Set(['claimed', 'executing', 'releasing', 'reconciled']),
@@ -239,7 +251,7 @@ function assertRecoveryUpdate(
   }
 }
 
-function sameRecoveryUsage(
+export function sameRecoveryUsage(
   left: SandboxUsageReceipt,
   right: SandboxUsageReceipt,
 ): boolean {
