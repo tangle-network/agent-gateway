@@ -1,7 +1,7 @@
 import type { ApiKey, ApiKeyStore, ApiKeyUpdate } from './api-keys'
 import { ApiKeyReservationsSql } from './api-key-reservations-sql'
 import type { SqlAdapter } from './a2a/task-store-sql'
-import { requireSqlIdentifier } from './sql'
+import { requireSqlIdentifier, sqlSafeInteger, type SqlInteger } from './sql'
 import type { ApiKeyRequestClaimResult } from './types'
 
 interface ApiKeyRow {
@@ -23,22 +23,20 @@ interface ApiKeyRow {
 interface ApiKeyUsageRow {
   request_id: string
   key_id: string
-  cost_cents: number | string | bigint
+  cost_cents: SqlInteger
 }
 
 interface ApiKeyRequestStateRow {
   key_id: string
-  claim_sequence: number | string | bigint
-  reference_at: number | string | bigint
-  day_bucket: number | string | bigint
-  rate_limit: number | string | bigint
-  daily_limit: number | string | bigint
-  minute_count: number | string | bigint
-  day_count: number | string | bigint
-  oldest_minute_at: number | string | bigint
+  claim_sequence: SqlInteger
+  reference_at: SqlInteger
+  day_bucket: SqlInteger
+  rate_limit: SqlInteger
+  daily_limit: SqlInteger
+  minute_count: SqlInteger
+  day_count: SqlInteger
+  oldest_minute_at: SqlInteger
 }
-
-type PublicApiKeyRow = Omit<ApiKeyRow, 'key_hash'>
 
 export interface SqlApiKeyStoreOptions {
   table?: string
@@ -49,13 +47,20 @@ export interface SqlApiKeyStoreOptions {
 
 const REQUEST_CLAIM_PRUNE_INTERVAL = 256
 
+function tableNames(options: SqlApiKeyStoreOptions): Required<SqlApiKeyStoreOptions> {
+  const table = requireSqlIdentifier(options.table ?? 'agent_api_key')
+  return {
+    table,
+    usageTable: requireSqlIdentifier(options.usageTable ?? `${table}_usage`),
+    requestTable: requireSqlIdentifier(options.requestTable ?? `${table}_request`),
+    reservationTable: requireSqlIdentifier(options.reservationTable ?? `${table}_reservation`),
+  }
+}
+
 export function sqlApiKeyStoreSchemaStatements(
   options: SqlApiKeyStoreOptions = {},
 ): readonly string[] {
-  const table = requireSqlIdentifier(options.table ?? 'agent_api_key')
-  const usageTable = requireSqlIdentifier(options.usageTable ?? `${table}_usage`)
-  const requestTable = requireSqlIdentifier(options.requestTable ?? `${table}_request`)
-  const reservationTable = requireSqlIdentifier(options.reservationTable ?? `${table}_reservation`)
+  const { table, usageTable, requestTable, reservationTable } = tableNames(options)
   return [
     `CREATE TABLE IF NOT EXISTS ${table} (
       id TEXT PRIMARY KEY,
@@ -140,8 +145,9 @@ function rowToApiKey(row: ApiKeyRow): ApiKey {
   }
 }
 
-function publicRowToApiKey(row: PublicApiKeyRow): Omit<ApiKey, 'keyHash'> {
-  const { keyHash: _keyHash, ...key } = rowToApiKey({ ...row, key_hash: '' })
+/** A key as its owner may see it. */
+function rowToPublicApiKey(row: ApiKeyRow): Omit<ApiKey, 'keyHash'> {
+  const { keyHash: _keyHash, ...key } = rowToApiKey(row)
   return key
 }
 
@@ -156,10 +162,10 @@ export class SqlApiKeyStore implements ApiKeyStore {
     private readonly db: SqlAdapter,
     options: SqlApiKeyStoreOptions = {},
   ) {
-    this.table = requireSqlIdentifier(options.table ?? 'agent_api_key')
-    this.usageTable = requireSqlIdentifier(options.usageTable ?? `${this.table}_usage`)
-    this.requestTable = requireSqlIdentifier(options.requestTable ?? `${this.table}_request`)
-    const reservationTable = requireSqlIdentifier(options.reservationTable ?? `${this.table}_reservation`)
+    const { table, usageTable, requestTable, reservationTable } = tableNames(options)
+    this.table = table
+    this.usageTable = usageTable
+    this.requestTable = requestTable
     this.reservations = new ApiKeyReservationsSql(db, reservationTable, this.table, this.usageTable)
     if (new Set([this.table, this.usageTable, this.requestTable, reservationTable]).size !== 4) {
       throw new TypeError('API key, usage, request, and reservation table names must differ')
@@ -224,65 +230,46 @@ export class SqlApiKeyStore implements ApiKeyStore {
   }
 
   async list(userId: string): Promise<Omit<ApiKey, 'keyHash'>[]> {
-    const rows = await this.db.query<PublicApiKeyRow>(
-      `SELECT k.id, k.user_id, k.name, k.key_prefix, k.scopes, k.rate_limit, k.daily_limit,
-        k.spending_limit_cents,
-        k.spent_cents + COALESCE((
-          SELECT SUM(u.cost_cents) FROM ${this.usageTable} AS u WHERE u.key_id = k.id
-        ), 0) AS spent_cents,
-        ${this.lastUsedAt('k')} AS last_used_at,
-        k.expires_at, k.created_at
-       FROM ${this.table} AS k
-       WHERE k.user_id = ?
-       ORDER BY k.created_at DESC`,
-      [userId],
-    )
-    return rows.map(publicRowToApiKey)
+    return (await this.readKeys('k.user_id = ? ORDER BY k.created_at DESC', [userId])).map(rowToPublicApiKey)
   }
 
   async findByHash(keyHash: string): Promise<ApiKey | null> {
-    const rows = await this.db.query<ApiKeyRow>(
-      `SELECT k.id, k.user_id, k.name, k.key_hash, k.key_prefix, k.scopes,
-        k.rate_limit, k.daily_limit, k.spending_limit_cents,
-        k.spent_cents + COALESCE((
-          SELECT SUM(u.cost_cents) FROM ${this.usageTable} AS u WHERE u.key_id = k.id
-        ), 0) AS spent_cents,
-        ${this.lastUsedAt('k')} AS last_used_at,
-        k.expires_at, k.created_at
-       FROM ${this.table} AS k
-       WHERE k.key_hash = ?
-       LIMIT 1`,
-      [keyHash],
-    )
-    return rows[0] ? rowToApiKey(rows[0]) : null
-  }
-
-  /**
-   * Last use: the newest request claim (every admitted call writes one; pruning keeps today
-   * and yesterday), then the newest settled usage, then the stored column.
-   */
-  private lastUsedAt(alias: string): string {
-    return `COALESCE((
-          SELECT MAX(r.created_at) FROM ${this.requestTable} AS r WHERE r.key_id = ${alias}.id
-        ), (
-          SELECT MAX(u.created_at) FROM ${this.usageTable} AS u WHERE u.key_id = ${alias}.id
-        ), ${alias}.last_used_at)`
+    const row = (await this.readKeys('k.key_hash = ? LIMIT 1', [keyHash]))[0]
+    return row ? rowToApiKey(row) : null
   }
 
   async get(userId: string, keyId: string): Promise<Omit<ApiKey, 'keyHash'> | null> {
-    const rows = await this.db.query<PublicApiKeyRow>(
-      `SELECT k.id, k.user_id, k.name, k.key_prefix, k.scopes, k.rate_limit, k.daily_limit,
-        k.spending_limit_cents,
-        k.spent_cents + COALESCE((
-          SELECT SUM(u.cost_cents) FROM ${this.usageTable} AS u WHERE u.key_id = k.id
-        ), 0) AS spent_cents,
-        ${this.lastUsedAt('k')} AS last_used_at,
+    const row = (await this.readKeys('k.id = ? AND k.user_id = ?', [keyId, userId]))[0]
+    return row ? rowToPublicApiKey(row) : null
+  }
+
+  /**
+   * Keys with what they spent and when they were last used.
+   * Last use is the newest request claim (every admitted call writes one; pruning keeps today
+   * and yesterday), then the newest settled usage, then the stored column.
+   */
+  private readKeys(where: string, params: readonly unknown[]): Promise<ApiKeyRow[]> {
+    return this.db.query<ApiKeyRow>(
+      `SELECT k.id, k.user_id, k.name, k.key_hash, k.key_prefix, k.scopes,
+        k.rate_limit, k.daily_limit, k.spending_limit_cents,
+        ${this.spentCents} AS spent_cents,
+        COALESCE((
+          SELECT MAX(r.created_at) FROM ${this.requestTable} AS r WHERE r.key_id = k.id
+        ), (
+          SELECT MAX(u.created_at) FROM ${this.usageTable} AS u WHERE u.key_id = k.id
+        ), k.last_used_at) AS last_used_at,
         k.expires_at, k.created_at
        FROM ${this.table} AS k
-       WHERE k.id = ? AND k.user_id = ?`,
-      [keyId, userId],
+       WHERE ${where}`,
+      params,
     )
-    return rows[0] ? publicRowToApiKey(rows[0]) : null
+  }
+
+  /** What key `k` has spent: the stored sum and every usage row since. */
+  private get spentCents(): string {
+    return `k.spent_cents + COALESCE((
+          SELECT SUM(u.cost_cents) FROM ${this.usageTable} AS u WHERE u.key_id = k.id
+        ), 0)`
   }
 
   async update(userId: string, keyId: string, changes: ApiKeyUpdate): Promise<Omit<ApiKey, 'keyHash'> | null> {
@@ -439,9 +426,7 @@ export class SqlApiKeyStore implements ApiKeyStore {
        WHERE k.id = ?
          AND (
            k.spending_limit_cents IS NULL OR
-           k.spent_cents + COALESCE((
-             SELECT SUM(u.cost_cents) FROM ${this.usageTable} AS u WHERE u.key_id = k.id
-           ), 0) + ${this.reservations.outstanding(true)} + ? <= k.spending_limit_cents
+           ${this.spentCents} + ${this.reservations.outstanding(true)} + ? <= k.spending_limit_cents
          )
          AND NOT EXISTS (SELECT 1 FROM ${this.reservations.table} r WHERE r.request_id = ?
            AND (r.key_id <> k.id OR r.state = 'released' OR r.reserved_cents < ?))
@@ -467,9 +452,7 @@ export class SqlApiKeyStore implements ApiKeyStore {
       spent_cents: number
     }>(
       `SELECT k.spending_limit_cents,
-        k.spent_cents + COALESCE((
-          SELECT SUM(u.cost_cents) FROM ${this.usageTable} AS u WHERE u.key_id = k.id
-        ), 0) AS spent_cents
+        ${this.spentCents} AS spent_cents
        FROM ${this.table} AS k WHERE k.id = ?`,
       [keyId],
     ))[0]
@@ -585,14 +568,6 @@ function requestClaimResult(
     minuteResetAt: Math.max(referenceAt, oldestMinuteAt + 60) * 1_000,
     dailyResetAt: (dayBucket + 1) * 86_400_000,
   }
-}
-
-function sqlSafeInteger(value: number | string | bigint, column: string): number {
-  const parsed = typeof value === 'number' ? value : Number(value)
-  if (!Number.isSafeInteger(parsed)) {
-    throw new TypeError(`${column} must be a safe integer`)
-  }
-  return parsed
 }
 
 export class ApiKeySpendingLimitExceededError extends Error {

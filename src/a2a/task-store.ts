@@ -5,7 +5,7 @@
  */
 
 import type { Task } from './types'
-import { inspectTaskExecution } from './execution-fence'
+import { ownsLiveExecution } from './execution-fence'
 import { hasPendingPaymentRecovery } from './task-metadata'
 
 export interface TaskStore {
@@ -68,16 +68,7 @@ export class InMemoryTaskStore implements TaskStore {
     this.gc()
     const entry = this.entries.get(expected.id)
     if (!entry || JSON.stringify(entry.task) !== JSON.stringify(expected)) return false
-    const expectedMarker = inspectTaskExecution(expected)
-    const nextMarker = inspectTaskExecution(next)
-    if (
-      expectedMarker.state !== 'valid' ||
-      nextMarker.state !== 'valid' ||
-      expectedMarker.marker.requestId !== requestId ||
-      nextMarker.marker.requestId !== requestId ||
-      expectedMarker.marker.lease.expiresAt <= now ||
-      nextMarker.marker.lease.expiresAt <= now
-    ) return false
+    if (!ownsLiveExecution(expected, requestId, now) || !ownsLiveExecution(next, requestId, now)) return false
     this.entries.set(expected.id, { task: clone(next), expiresAt: Date.now() + this.ttlMs })
     return true
   }

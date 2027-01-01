@@ -112,6 +112,14 @@ export function ownsTaskExecution(task: Task, requestId: string): boolean {
   return task.status.state === 'working' && readTaskExecution(task)?.requestId === requestId
 }
 
+/** Whether a task carries this request's execution marker and its lease has not run out. */
+export function ownsLiveExecution(task: Task, requestId: string, now: number): boolean {
+  const inspection = inspectTaskExecution(task)
+  return inspection.state === 'valid' &&
+    inspection.marker.requestId === requestId &&
+    inspection.marker.lease.expiresAt > now
+}
+
 /** Remote cancellation is rejected while a live execution fence is held. */
 export function hasActiveTaskExecution(task: Task, now = Date.now()): boolean {
   const marker = readTaskExecution(task)
