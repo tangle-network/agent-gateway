@@ -15,33 +15,46 @@ import {
   ApiKeyRequestClaimUnavailableError,
   ApiKeyRequestLimitExceededError,
 } from '../api-keys'
-
 import {
   type AuthorizedRequest,
   type GatewayState,
   authenticateAndGuard,
   claimPayment,
 } from '../dispatch'
+import { errorText } from '../error-text'
 import type {
   ChatMessage,
   GatewayConfig,
 } from '../types'
 import { buildAgentCard } from './agent-card'
-import { hasActiveTaskExecution } from './execution-fence'
-import { executeMessageSend } from './message-send-execution'
-import { executeMessageStream } from './message-stream-execution'
+import { a2aConfig, type A2AContext } from './context'
 import { fail, ok, parseEnvelope } from './jsonrpc'
+import { executeMessage } from './message-execution'
 import {
-  type PushNotificationStore,
-} from './push-notifications'
-import { type TaskStore } from './task-store'
+  attachPaymentRecoveryMarker,
+  hasPaymentReleaseRecovery,
+  preservePaymentRecoveryMarker,
+  releaseTaskPayment,
+  retainPaymentRecoveryMarker,
+} from './payment-recovery'
+import {
+  deletePushConfig,
+  getPushConfig,
+  handlePushConfig,
+  listPushConfigs,
+  setPushConfig,
+} from './push-config-methods'
+import type { PushNotificationStore } from './push-notifications'
+import { loadTask } from './task-access'
+import { TaskCancellationRegistry } from './task-cancellation'
+import { recoverTask } from './task-execution-recovery'
+import { cryptoRandomId } from './task-metadata'
+import { handleTasksCancel, handleTasksGet, handleTasksResubscribe } from './task-methods'
+import { deliverTaskPush } from './task-push-delivery'
+import { compareAndSetTask, isTerminal, nowIso, withStatus } from './task-state'
+import type { TaskStore } from './task-store'
+import { clearTaskSubmission, withTaskOrigin, withTaskSubmission } from './task-submission-recovery'
 import { extractTextFromMessage } from './translate'
-import { getTaskExecutionSource } from './detached-sandbox'
-import {
-  reconcileTaskExecution,
-  recoverExpiredExecutionIfNeeded,
-  type TaskExecutionRecoveryDependencies,
-} from './task-execution-recovery'
 import {
   A2A_ERROR_CODES,
   type JSONRPCRequest,
@@ -49,140 +62,56 @@ import {
   type MessageSendParams,
   type Task,
 } from './types'
-import {
-  attachPaymentRecoveryMarker,
-  hasPaymentReleaseRecovery,
-  preservePaymentRecoveryMarker,
-  releaseTaskPayment,
-  recoverPaymentMarkerIfNeeded,
-  recoverPaymentReleaseIfNeeded,
-  retainPaymentRecoveryMarker,
-} from './payment-recovery'
-import {
-  isTaskFinalizing,
-  recoverFinalizationIfNeeded,
-} from './task-finalization'
-import {
-  clearTaskSubmission,
-  readTaskOrigin,
-  recoverSubmissionIfNeeded,
-  withTaskOrigin,
-  withTaskSubmission,
-} from './task-submission-recovery'
-import { deliverTaskPush, type PushDeliveryDependencies } from './task-push-delivery'
-import {
-  TaskCancellationRegistry,
-} from './task-cancellation'
-import {
-  createTaskLifecycle as buildTaskLifecycle,
-  type TaskLifecycle,
-} from './task-lifecycle'
-import {
-  handleTasksCancel,
-  handleTasksGet,
-  handleTasksResubscribe,
-  type TaskMethodDependencies,
-} from './task-methods'
-import {
-  handlePushDelete,
-  handlePushGet,
-  handlePushList,
-  handlePushSet,
-  type PushConfigMethodDependencies,
-} from './push-config-methods'
-import {
-  compareAndSetTask,
-  cryptoRandomId,
-  isTerminal,
-  shouldPreserveTask,
-  nowIso,
-  withStatus,
-} from './task-state'
-
-export interface A2AHandlerDeps {
-  config: GatewayConfig
-  state: GatewayState
-  taskStore: TaskStore
-  pushStore?: PushNotificationStore
-}
 
 const MAX_A2A_BODY_BYTES = 64 * 1024
 
 class RequestBodyTooLargeError extends Error {}
 
-function a2aConfig(config: GatewayConfig): Exclude<GatewayConfig['a2a'], false | undefined> | undefined {
-  return config.a2a === false ? undefined : config.a2a
-}
-
-function createTaskLifecycle(deps: A2AHandlerDeps): TaskLifecycle {
-  return buildTaskLifecycle({
-    taskStore: deps.taskStore,
-    config: deps.config,
-    state: deps.state,
-    deliverPush: (task) => maybeDeliverPush(task, deps),
-  })
-}
-
-function taskExecutionRecoveryDeps(deps: A2AHandlerDeps): TaskExecutionRecoveryDependencies {
-  return {
-    config: deps.config,
-    taskStore: deps.taskStore,
-    createLifecycle: () => createTaskLifecycle(deps),
-    deliverPush: (task) => maybeDeliverPush(task, deps),
+export function createA2AHandlers(deps: {
+  config: GatewayConfig
+  state: GatewayState
+  taskStore: TaskStore
+  pushStore?: PushNotificationStore
+}) {
+  const { config, state, pushStore } = deps
+  const push = a2aConfig(config)
+  const taskStore = requireAtomicTaskStore(deps.taskStore)
+  const ctx: A2AContext = {
+    config,
+    state,
+    taskStore,
+    pushStore,
+    cancels: new TaskCancellationRegistry(),
+    deliverPush: (task) => deliverTaskPush(task, {
+      taskStore,
+      pushStore,
+      demoMode: config.x402.demoMode === true,
+      webhookSecret: push?.webhookSecret,
+      fetcher: push?.pushFetcher,
+      urlValidator: push?.pushUrlValidator,
+      onDeliveryFailure: (failedTask, result) => {
+        void state.obs?.onStreamError?.(
+          { requestId: result.taskId, agentSlug: failedTask.id, startMs: Date.now() },
+          {
+            consumerId: result.configId,
+            errorMessage: `push delivery failed (${result.status ?? 'no-status'}): ${result.error ?? 'non-2xx'}`,
+          },
+        )
+      },
+    }),
   }
-}
-
-function buildTaskMethodDependencies(
-  deps: A2AHandlerDeps,
-  cancels: TaskCancellationRegistry,
-): TaskMethodDependencies {
-  const lifecycle = createTaskLifecycle(deps)
-  return {
-    taskStore: deps.taskStore,
-    payment: lifecycle.payment,
-    cancels,
-    authorizeTaskAccess: (c, req, task) => authorizeTaskAccess(c, req, task, deps),
-    recoverTask: (task, requestedAgentSlug) =>
-      recoverTaskIfNeeded(task, deps, requestedAgentSlug),
-    deliverPush: (task) => maybeDeliverPush(task, deps),
-    getTaskExecution: (task, requestedAgentSlug) =>
-      getTaskExecutionSource(task, deps, requestedAgentSlug),
-    reconcileTask: (task, requestedAgentSlug, allowActive) =>
-      reconcileTaskExecution(task, taskExecutionRecoveryDeps(deps), requestedAgentSlug, allowActive),
-  }
-}
-
-function buildPushConfigMethodDependencies(
-  deps: A2AHandlerDeps,
-): PushConfigMethodDependencies {
-  const config = a2aConfig(deps.config)
-  return {
-    taskStore: deps.taskStore,
-    pushStore: deps.pushStore,
-    demoMode: deps.config.x402.demoMode === true,
-    urlValidator: config?.pushUrlValidator,
-    authorizeTaskAccess: (c, req, task) => authorizeTaskAccess(c, req, task, deps),
-  }
-}
-
-export function createA2AHandlers(deps: A2AHandlerDeps) {
-  const runtimeDeps: A2AHandlerDeps = {
-    ...deps,
-    taskStore: requireAtomicTaskStore(deps.taskStore),
-  }
-  const cancels = new TaskCancellationRegistry()
 
   // GET /:slug/.well-known/agent.json
   const handleAgentCard = async (c: Context): Promise<Response> => {
     const slug = c.req.param('slug')
     if (!slug) return c.json({ error: 'slug required' }, 400)
-    const agent = await deps.config.resolveAgent(slug)
+    const agent = await config.resolveAgent(slug)
     if (!agent || !agent.enabled) {
       return c.json({ error: 'Agent not found or not published' }, 404)
     }
     const url = new URL(c.req.url)
     const agentUrl = `${url.origin}${url.pathname.replace(/\/\.well-known\/agent\.json$/, '')}`
-    return c.json(buildAgentCard(agent, deps.config, agentUrl))
+    return c.json(buildAgentCard(agent, config, agentUrl))
   }
 
   // POST /:slug — JSON-RPC dispatcher
@@ -217,23 +146,22 @@ export function createA2AHandlers(deps: A2AHandlerDeps) {
 
     switch (parsed.method) {
       case 'message/send':
-        return handleMessageSend(c, slug, parsed, runtimeDeps, cancels)
       case 'message/stream':
-        return handleMessageStream(c, slug, parsed, runtimeDeps, cancels)
+        return handleMessage(c, slug, parsed, ctx)
       case 'tasks/get':
-        return handleTasksGet(c, parsed, buildTaskMethodDependencies(runtimeDeps, cancels))
+        return handleTasksGet(c, parsed, ctx)
       case 'tasks/cancel':
-        return handleTasksCancel(c, parsed, buildTaskMethodDependencies(runtimeDeps, cancels))
+        return handleTasksCancel(c, parsed, ctx)
       case 'tasks/resubscribe':
-        return handleTasksResubscribe(c, parsed, buildTaskMethodDependencies(runtimeDeps, cancels))
+        return handleTasksResubscribe(c, parsed, ctx)
       case 'tasks/pushNotificationConfig/set':
-        return handlePushSet(c, parsed, buildPushConfigMethodDependencies(runtimeDeps))
+        return handlePushConfig(c, parsed, ctx, setPushConfig)
       case 'tasks/pushNotificationConfig/get':
-        return handlePushGet(c, parsed, buildPushConfigMethodDependencies(runtimeDeps))
+        return handlePushConfig(c, parsed, ctx, getPushConfig)
       case 'tasks/pushNotificationConfig/list':
-        return handlePushList(c, parsed, buildPushConfigMethodDependencies(runtimeDeps))
+        return handlePushConfig(c, parsed, ctx, listPushConfigs)
       case 'tasks/pushNotificationConfig/delete':
-        return handlePushDelete(c, parsed, buildPushConfigMethodDependencies(runtimeDeps))
+        return handlePushConfig(c, parsed, ctx, deletePushConfig)
       default:
         return c.json(
           fail(parsed.id, A2A_ERROR_CODES.METHOD_NOT_FOUND, `unknown method '${parsed.method}'`),
@@ -244,74 +172,18 @@ export function createA2AHandlers(deps: A2AHandlerDeps) {
   return { handleAgentCard, handleJsonRpc }
 }
 
-// ── message/send (synchronous) ────────────────────────────────────────────
-
-async function handleMessageSend(
+async function handleMessage(
   c: Context,
   slug: string,
   req: JSONRPCRequest,
-  deps: A2AHandlerDeps,
-  cancels: TaskCancellationRegistry,
+  ctx: A2AContext,
 ): Promise<Response> {
-  const guard = await guardMessageRequest(c, slug, req, deps)
+  const guard = await guardMessageRequest(c, slug, req, ctx)
   if (guard instanceof Response) return guard
   const { authz, task } = guard
-  setPaymentResponseHeaders(c, authz)
-  const controller = cancels.register(task.id)
-  const lifecycle = createTaskLifecycle(deps)
-  try {
-    return await executeMessageSend(
-      c,
-      req,
-      { taskStore: deps.taskStore, config: deps.config, ...lifecycle },
-      authz,
-      task,
-      controller.signal,
-    )
-  } finally {
-    cancels.clear(task.id)
-  }
-}
-
-// ── message/stream (SSE) ──────────────────────────────────────────────────
-
-async function handleMessageStream(
-  c: Context,
-  slug: string,
-  req: JSONRPCRequest,
-  deps: A2AHandlerDeps,
-  cancels: TaskCancellationRegistry,
-): Promise<Response> {
-  const guard = await guardMessageRequest(c, slug, req, deps)
-  if (guard instanceof Response) return guard
-  const { authz, task } = guard
-  setPaymentResponseHeaders(c, authz)
-  return executeMessageStream(
-    c,
-    req,
-    {
-      taskStore: deps.taskStore,
-      config: deps.config,
-      lifecycle: createTaskLifecycle(deps),
-      cancels,
-      deliverPush: (streamTask) => maybeDeliverPush(streamTask, deps),
-      reportStreamError: async (streamAuthz, error) => {
-        await deps.state.obs?.onStreamError?.(
-          {
-            requestId: streamAuthz.requestId,
-            agentSlug: streamAuthz.agent.slug,
-            startMs: streamAuthz.startMs,
-          },
-          {
-            consumerId: streamAuthz.consumerId,
-            errorMessage: error instanceof Error ? error.message : String(error),
-          },
-        )
-      },
-    },
-    authz,
-    task,
-  )
+  if (authz.mppChargeOperation) c.header('Payment-Receipt', authz.mppChargeOperation.receipt)
+  if (authz.paymentRecoveryId) c.header('X-Payment-Operation-Id', authz.paymentRecoveryId)
+  return executeMessage(c, req, ctx, authz, task)
 }
 
 // ── Shared message-send setup (auth + task allocation) ────────────────────
@@ -325,7 +197,7 @@ async function guardMessageRequest(
   c: Context,
   slug: string,
   req: JSONRPCRequest,
-  deps: A2AHandlerDeps,
+  ctx: A2AContext,
 ): Promise<GuardSuccess | Response> {
   const params = req.params as MessageSendParams | undefined
   if (!params || !params.message) {
@@ -339,15 +211,9 @@ async function guardMessageRequest(
   let billingMessages: ChatMessage[] = [{ role: 'user', content: extracted.text }]
   let knownTaskContextId: string | undefined
   if (typeof params.message.taskId === 'string') {
-    const storedForQuote = await deps.taskStore.get(params.message.taskId)
-    if (!storedForQuote) {
-      return c.json(
-        fail(req.id, A2A_ERROR_CODES.TASK_NOT_FOUND, `task '${params.message.taskId}' not found`),
-      )
-    }
-    const accessError = await authorizeTaskAccess(c, req, storedForQuote, deps)
-    if (accessError) return accessError
-    const quotedTask = await recoverTaskIfNeeded(storedForQuote, deps, slug)
+    const storedForQuote = await loadTask(c, req, ctx, params.message.taskId)
+    if (storedForQuote instanceof Response) return storedForQuote
+    const quotedTask = await recoverTask(storedForQuote, ctx, slug)
     if (quotedTask.status.state === 'input-required') {
       billingMessages = [
         ...taskHistoryAsChatMessages(quotedTask),
@@ -360,7 +226,7 @@ async function guardMessageRequest(
   const messageContextId = typeof params.message.contextId === 'string'
     ? params.message.contextId
     : undefined
-  const requestedThreadId = deps.config.conversationMode === 'thread'
+  const requestedThreadId = ctx.config.conversationMode === 'thread'
     ? knownTaskContextId ?? messageContextId
     : undefined
 
@@ -368,8 +234,8 @@ async function guardMessageRequest(
     c,
     slug,
     billingMessages,
-    deps.config,
-    deps.state,
+    ctx.config,
+    ctx.state,
     undefined,
     requestedThreadId,
   )
@@ -386,15 +252,9 @@ async function guardMessageRequest(
   // A supplied taskId must identify an existing task. Only `input-required`
   // tasks accept a follow-up message.
   if (typeof params.message.taskId === 'string') {
-    const storedExisting = await deps.taskStore.get(params.message.taskId)
-    if (!storedExisting) {
-      return c.json(
-        fail(req.id, A2A_ERROR_CODES.TASK_NOT_FOUND, `task '${params.message.taskId}' not found`),
-      )
-    }
-    const accessError = await authorizeTaskAccess(c, req, storedExisting, deps)
-    if (accessError) return accessError
-    const existing = await recoverTaskIfNeeded(storedExisting, deps, slug)
+    const storedExisting = await loadTask(c, req, ctx, params.message.taskId)
+    if (storedExisting instanceof Response) return storedExisting
+    const existing = await recoverTask(storedExisting, ctx, slug)
     if (existing.status.state !== 'input-required') {
       return c.json(
         fail(
@@ -415,19 +275,19 @@ async function guardMessageRequest(
       history: [...(existing.history ?? []), appendedMessage],
       metadata: withTaskSubmission(existing.metadata, authz),
     }
-    if (!await compareAndSetTask(deps.taskStore, existing, continued)) {
+    if (!await compareAndSetTask(ctx.taskStore, existing, continued)) {
       return c.json(
         fail(req.id, A2A_ERROR_CODES.INVALID_PARAMS, `task '${existing.id}' changed before continuation`),
       )
     }
-    const claimedTask = await claimTaskPayment(c, req, continued, authz, deps, existing)
+    const claimedTask = await claimTaskPayment(c, req, continued, authz, ctx, existing)
     if (claimedTask instanceof Response) return claimedTask
     return { authz, task: claimedTask }
   }
 
   const taskId = `task_${cryptoRandomId()}`
   const contextId = knownTaskContextId ?? (
-    deps.config.conversationMode === 'thread'
+    ctx.config.conversationMode === 'thread'
       ? authz.threadId ?? `ctx_${cryptoRandomId()}`
       : messageContextId ?? `ctx_${cryptoRandomId()}`
   )
@@ -444,12 +304,12 @@ async function guardMessageRequest(
     history: [initialMessage],
     metadata: withTaskSubmission(withTaskOrigin(undefined, authz.agent), authz),
   }
-  if (!await createTask(deps.taskStore, task)) {
+  if (!await createTask(ctx.taskStore, task)) {
     return c.json(
       fail(req.id, A2A_ERROR_CODES.INVALID_PARAMS, `task '${task.id}' already exists`),
     )
   }
-  const claimedTask = await claimTaskPayment(c, req, task, authz, deps)
+  const claimedTask = await claimTaskPayment(c, req, task, authz, ctx)
   if (claimedTask instanceof Response) return claimedTask
   return { authz, task: claimedTask }
 }
@@ -459,16 +319,15 @@ async function claimTaskPayment(
   req: JSONRPCRequest,
   task: Task,
   authz: AuthorizedRequest,
-  deps: A2AHandlerDeps,
+  ctx: A2AContext,
   paymentFailureTask?: Task,
 ): Promise<Response | Task> {
-  const lifecycle = createTaskLifecycle(deps)
   let paymentTask = task
   try {
-    await claimPayment(authz, deps.config, deps.state, {
+    await claimPayment(authz, ctx.config, ctx.state, {
       onRecoveryPrepared: async (recoveryId) => {
         paymentTask = await attachPaymentRecoveryMarker(
-          deps.taskStore,
+          ctx.taskStore,
           paymentTask,
           recoveryId,
         )
@@ -479,26 +338,26 @@ async function claimTaskPayment(
     if (apiKeyFailure && !paymentFailureTask) {
       // This task id has not left the request yet, and API-key admission owns
       // no payment recovery state. Do not retain one task per rejected call.
-      await deps.taskStore.delete(task.id)
+      await ctx.taskStore.delete(task.id)
       return apiKeyFailure
     }
     let recoveryTask = paymentTask
     try {
       recoveryTask = await retainPaymentRecoveryMarker(
-        deps.taskStore,
+        ctx.taskStore,
         paymentTask,
         authz.paymentRecoveryId,
       )
     } catch (error) {
       console.error(
         `[a2a] failed to attach payment recovery to ${task.id}:`,
-        error instanceof Error ? error.message : String(error),
+        errorText(error),
       )
     }
     const releasedTask = await releaseTaskPayment(
       authz,
       recoveryTask,
-      lifecycle.payment,
+      ctx,
       'payment authorization failed',
       false,
     )
@@ -514,20 +373,20 @@ async function claimTaskPayment(
           ? cleanedReleasedTask
           : withStatus(cleanedReleasedTask, 'failed')
     try {
-      if (await compareAndSetTask(deps.taskStore, releasedTask, failed) && isTerminal(failed.status.state)) {
-        await maybeDeliverPush(failed, deps)
+      if (await compareAndSetTask(ctx.taskStore, releasedTask, failed) && isTerminal(failed.status.state)) {
+        await ctx.deliverPush(failed)
       }
     } catch (taskError) {
       console.error(
         `[a2a] failed to persist payment-failed task ${task.id}:`,
-        taskError instanceof Error ? taskError.message : String(taskError),
+        errorText(taskError),
       )
     }
     if (apiKeyFailure) return apiKeyFailure
     return c.json(fail(req.id, A2A_ERROR_CODES.INTERNAL_ERROR, 'Payment authorization failed'))
   }
 
-  const current = await deps.taskStore.get(task.id)
+  const current = await ctx.taskStore.get(task.id)
   if (current && JSON.stringify(current) === JSON.stringify(paymentTask)) {
     return paymentTask
   }
@@ -536,20 +395,20 @@ async function claimTaskPayment(
     let recoveryTask = changedTask
     try {
       recoveryTask = await retainPaymentRecoveryMarker(
-        deps.taskStore,
+        ctx.taskStore,
         changedTask,
         authz.paymentRecoveryId,
       )
     } catch (error) {
       console.error(
         `[a2a] failed to retain payment recovery after task race for ${task.id}:`,
-        error instanceof Error ? error.message : String(error),
+        errorText(error),
       )
     }
     const released = await releaseTaskPayment(
       authz,
       recoveryTask,
-      lifecycle.payment,
+      ctx,
       'A2A task changed during payment confirmation',
       false,
     )
@@ -599,57 +458,6 @@ function apiKeyClaimFailureResponse(
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
-function setPaymentResponseHeaders(c: Context, authz: AuthorizedRequest): void {
-  if (authz.mppChargeOperation) {
-    c.header('Payment-Receipt', authz.mppChargeOperation.receipt)
-  }
-  if (authz.paymentRecoveryId) {
-    c.header('X-Payment-Operation-Id', authz.paymentRecoveryId)
-  }
-}
-
-async function authorizeTaskAccess(
-  c: Context,
-  req: JSONRPCRequest,
-  task: Task,
-  deps: A2AHandlerDeps,
-): Promise<Response | undefined> {
-  const requestedAgentSlug = c.req.param('slug') ?? ''
-  const origin = readTaskOrigin(task)
-  if (origin) {
-    const requestedAgent = await deps.config.resolveAgent(requestedAgentSlug)
-    if (!requestedAgent || requestedAgent.id !== origin.agentId) {
-      return c.json(fail(req.id, A2A_ERROR_CODES.TASK_ACCESS_DENIED, 'task belongs to a different agent'), 403)
-    }
-  } else if (!deps.config.x402.demoMode) {
-    return c.json(fail(req.id, A2A_ERROR_CODES.TASK_ACCESS_DENIED, 'task origin is not recorded'), 403)
-  }
-  const authorize = a2aConfig(deps.config)?.authorizeTaskAccess
-  if (!authorize && deps.config.x402.demoMode) return undefined
-  if (!authorize) {
-    return c.json(
-      fail(req.id, A2A_ERROR_CODES.TASK_ACCESS_DENIED, 'task access authorization is not configured'),
-      403,
-    )
-  }
-  let allowed = false
-  try {
-    allowed = await authorize(task, {
-      method: req.method,
-      agentSlug: requestedAgentSlug,
-      authorization: c.req.header('Authorization') ?? '',
-      paymentSignature: c.req.header('X-Payment-Signature') ?? '',
-    })
-  } catch (error) {
-    console.error(
-      `[a2a] task access authorization failed for ${task.id}:`,
-      error instanceof Error ? error.message : String(error),
-    )
-  }
-  if (allowed) return undefined
-  return c.json(fail(req.id, A2A_ERROR_CODES.TASK_ACCESS_DENIED, 'task access denied'), 403)
-}
-
 function taskHistoryAsChatMessages(task: Task): ChatMessage[] {
   return (task.history ?? []).flatMap((message) => {
     const extracted = extractTextFromMessage(message)
@@ -676,31 +484,6 @@ function requireAtomicTaskStore(taskStore: TaskStore): TaskStore {
     'A2A production task store must implement createIfAbsent, compareAndSet, and compareAndSetExecution',
   )
   return taskStore
-}
-
-async function recoverTaskIfNeeded(
-  task: Task,
-  deps: A2AHandlerDeps,
-  requestedAgentSlug: string,
-): Promise<Task> {
-  const lifecycle = createTaskLifecycle(deps)
-  const paymentReleased = await recoverPaymentReleaseIfNeeded(task, lifecycle.payment)
-  const finalized = await recoverFinalizationIfNeeded(
-    paymentReleased,
-    lifecycle.finalization,
-    requestedAgentSlug,
-  )
-  const paymentRecovered = await recoverPaymentMarkerIfNeeded(finalized, lifecycle.payment)
-  const executionRecovered = await recoverExpiredExecutionIfNeeded(
-    paymentRecovered,
-    taskExecutionRecoveryDeps(deps),
-    requestedAgentSlug,
-  )
-  if (hasActiveTaskExecution(executionRecovered)) return executionRecovered
-  return recoverSubmissionIfNeeded(executionRecovered, {
-    taskStore: deps.taskStore,
-    deliverPush: lifecycle.finalization.deliverPush,
-  })
 }
 
 async function readJsonBody(request: Request): Promise<unknown> {
@@ -731,32 +514,4 @@ async function readJsonBody(request: Request): Promise<unknown> {
     offset += chunk.byteLength
   }
   return JSON.parse(new TextDecoder().decode(body)) as unknown
-}
-
-/**
- * Fire-and-forget push delivery. Idempotent w.r.t. push: if the task hasn't
- * reached a terminal state, this is a no-op. The dispatch logs failures via
- * the observer rather than failing the request — webhook receivers re-fetch
- * via `tasks/get` to confirm state.
- */
-async function maybeDeliverPush(task: Task, deps: A2AHandlerDeps): Promise<void> {
-  const config = a2aConfig(deps.config)
-  const pushDeps: PushDeliveryDependencies = {
-    taskStore: deps.taskStore,
-    pushStore: deps.pushStore,
-    demoMode: deps.config.x402.demoMode === true,
-    webhookSecret: config?.webhookSecret,
-    fetcher: config?.pushFetcher,
-    urlValidator: config?.pushUrlValidator,
-    onDeliveryFailure: (failedTask, result) => {
-      void deps.state.obs?.onStreamError?.(
-        { requestId: result.taskId, agentSlug: failedTask.id, startMs: Date.now() },
-        {
-          consumerId: result.configId,
-          errorMessage: `push delivery failed (${result.status ?? 'no-status'}): ${result.error ?? 'non-2xx'}`,
-        },
-      )
-    },
-  }
-  await deliverTaskPush(task, pushDeps)
 }

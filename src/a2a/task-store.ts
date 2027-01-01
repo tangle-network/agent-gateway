@@ -6,9 +6,7 @@
 
 import type { Task } from './types'
 import { inspectTaskExecution } from './execution-fence'
-import { hasPendingPaymentRecovery } from './task-recovery'
-
-export { hasPendingPaymentRecovery } from './task-recovery'
+import { hasPendingPaymentRecovery } from './task-metadata'
 
 export interface TaskStore {
   get(id: string): Promise<Task | undefined>

@@ -1,3 +1,4 @@
+import { errorText } from '../error-text'
 import {
   deliverDemoPushNotifications,
   deliverPushNotifications,
@@ -5,10 +6,10 @@ import {
   type PushNotificationDeliveryOptions,
   type PushNotificationStore,
 } from './push-notifications'
+import { clearTaskMetadata, withTaskMetadata } from './task-metadata'
 import type { Task } from './types'
 import {
   compareAndSetTask,
-  clearTaskMetadata,
   TERMINAL_STATES,
   type TaskStateStore,
 } from './task-state'
@@ -66,7 +67,7 @@ export async function deliverTaskPush(
     }
   } catch (err) {
     console.error(
-      `[agent-gateway] push delivery threw for task ${task.id}: ${err instanceof Error ? err.message : String(err)}`,
+      `[agent-gateway] push delivery threw for task ${task.id}: ${errorText(err)}`,
     )
   }
 }
@@ -83,19 +84,10 @@ async function claimTaskPushDelivery(
     if (!current || current.status.state !== terminalState) return false
     const existing = readPushDeliveryClaims(current)
     if (existing?.claims[configId] === terminalState) return false
-    const next: Task = {
-      ...current,
-      metadata: {
-        ...(current.metadata ?? {}),
-        [PUSH_DELIVERY_METADATA_KEY]: {
-          version: 1,
-          claims: {
-            ...(existing?.claims ?? {}),
-            [configId]: terminalState,
-          },
-        } satisfies TaskPushDeliveryClaims,
-      },
-    }
+    const next = withTaskMetadata(current, PUSH_DELIVERY_METADATA_KEY, {
+      version: 1,
+      claims: { ...existing?.claims, [configId]: terminalState },
+    } satisfies TaskPushDeliveryClaims)
     if (await compareAndSetTask(taskStore, current, next)) return true
   }
   throw new Error(`A2A push delivery claim changed too many times for task '${taskId}'`)

@@ -41,7 +41,8 @@
  */
 
 import { inspectTaskExecution } from './execution-fence'
-import { hasPendingPaymentRecovery, type TaskStore } from './task-store'
+import { hasPendingPaymentRecovery } from './task-metadata'
+import type { TaskStore } from './task-store'
 import type { Task } from './types'
 import { requireSqlIdentifier } from '../sql'
 

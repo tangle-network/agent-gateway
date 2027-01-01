@@ -1,46 +1,47 @@
-import type {
-  AuthorizedRequest,
-  SettleAndRecordOptions,
+import {
+  type AuthorizedRequest,
+  releasePaymentAfterFailure,
+  settleAndRecord,
+  type SettleAndRecordOptions,
 } from '../dispatch'
-import type { PaymentOperation, PaymentOperations } from '../payment-operations'
+import { errorText } from '../error-text'
+import type { PaymentOperation } from '../payment-operations'
 import {
   deserializePaymentOperation,
   serializePaymentOperation,
-  type PaymentRecoveryConfig,
-  type PaymentRecoveryRecord,
   type SerializedPaymentOperation,
 } from '../payment-recovery'
-import type { AgentMeta, PaymentMethod, SandboxExecutionBudget, SandboxUsageReceipt } from '../types'
+import { recoverPayment } from '../payment-recovery-worker'
+import type { PaymentMethod, SandboxExecutionBudget, SandboxUsageReceipt } from '../types'
+import type { A2AContext } from './context'
 import {
   clearPaymentRecoveryMarker,
   readPaymentRecoveryMarker,
+  releaseTaskPayment,
 } from './payment-recovery'
-import { clearTaskSubmission } from './task-submission-recovery'
-import type { Task } from './types'
+import { clearTaskMetadata, isTaskLease, newTaskLease, withTaskMetadata } from './task-metadata'
 import {
   agentMessage,
-  asError,
   compareAndSetTask,
-  clearTaskMetadata,
-  cryptoRandomId,
+  failTask,
   isTerminal,
   persistTaskIfCurrent,
+  retainForRecovery,
+  type RecoverableStep,
   type TaskStateStore,
   withStatus,
 } from './task-state'
 import { responseTextToArtifact } from './translate'
-import type { Artifact } from './types'
+import type { Artifact, Task } from './types'
 
 const FINALIZING_METADATA_KEY = 'gatewayFinalizing'
-const FINALIZATION_LEASE_MS = 5 * 60 * 1000
 
 export type FinalizationState = 'completed' | 'input-required' | 'canceled'
 
-export interface FinalizationRecord {
+export interface FinalizationRecord extends RecoverableStep {
   /** Absent on historical records with additive reasoning/tool charges. */
   tokenAccounting?: 'inclusive'
   version: 1
-  lease: { id: string; expiresAt: number }
   agentSlug: string
   requestId: string
   consumerId: string
@@ -56,36 +57,6 @@ export interface FinalizationRecord {
   maxOutputTokens: number
   executionBudget: SandboxExecutionBudget
   usageRecorded: boolean
-  recoveryAttempts?: number
-  recoveryError?: string
-}
-
-export interface TaskFinalizationDependencies {
-  taskStore: TaskStateStore
-  settle: (
-    authz: AuthorizedRequest,
-    usage: SandboxUsageReceipt,
-    options?: SettleAndRecordOptions,
-  ) => Promise<void>
-  resolveAgent: (slug: string) => Promise<AgentMeta | null | undefined>
-  paymentOperations?: PaymentOperations
-  paymentRecovery?: PaymentRecoveryConfig
-  recoverDurablePayment: (
-    recoveryId: string,
-    options?: { force?: boolean; usage?: SandboxUsageReceipt },
-  ) => Promise<PaymentRecoveryRecord | undefined>
-  releasePaymentAfterFailure: (
-    authz: AuthorizedRequest,
-    reason: string,
-    workObserved: boolean,
-  ) => Promise<void>
-  releaseTaskPayment: (
-    authz: AuthorizedRequest,
-    task: Task,
-    reason: string,
-    workObserved: boolean,
-  ) => Promise<Task>
-  deliverPush: (task: Task) => Promise<void>
 }
 
 export function buildFinalizationRecord(
@@ -100,7 +71,7 @@ export function buildFinalizationRecord(
   return {
     version: 1,
     tokenAccounting: 'inclusive',
-    lease: { id: cryptoRandomId(), expiresAt: Date.now() + FINALIZATION_LEASE_MS },
+    lease: newTaskLease(),
     agentSlug: authz.agent.slug,
     requestId: authz.requestId,
     consumerId: authz.consumerId,
@@ -120,26 +91,17 @@ export function buildFinalizationRecord(
 }
 
 export function withFinalizationRecord(task: Task, record: FinalizationRecord): Task {
-  return {
-    ...task,
-    metadata: { ...(task.metadata ?? {}), [FINALIZING_METADATA_KEY]: record },
-  }
+  return withTaskMetadata(task, FINALIZING_METADATA_KEY, record)
 }
 
 export function readFinalizationRecord(task: Task): FinalizationRecord | undefined {
   const raw = task.metadata?.[FINALIZING_METADATA_KEY]
   if (!raw || typeof raw !== 'object') return undefined
   const record = raw as Partial<FinalizationRecord>
-  if (
-    (record.tokenAccounting !== undefined && record.tokenAccounting !== 'inclusive') ||
-    record.version !== 1 ||
-    !record.lease ||
-    typeof record.lease.id !== 'string' ||
-    typeof record.lease.expiresAt !== 'number'
-  ) {
-    return undefined
-  }
-  return record as FinalizationRecord
+  return (record.tokenAccounting === undefined || record.tokenAccounting === 'inclusive') &&
+    record.version === 1 && isTaskLease(record.lease)
+    ? record as FinalizationRecord
+    : undefined
 }
 
 export function isTaskFinalizing(task: Task): boolean {
@@ -151,41 +113,64 @@ export function clearFinalizationMarker(task: Task): Task {
   return clearTaskMetadata(task, FINALIZING_METADATA_KEY)
 }
 
-function markUsageRecordedRecord(task: Task): Task {
-  const record = readFinalizationRecord(task)
-  if (!record || record.usageRecorded) return task
-  return withFinalizationRecord(task, { ...record, usageRecorded: true })
-}
-
-export async function markUsageRecorded(
+/**
+ * Store the record that settles a task. The compare-and-set decides every race. A write
+ * that only changed the task is not a reason to drop a finished run, so it starts again
+ * from the stored task while `mayFinalize` accepts it.
+ */
+export async function beginFinalization(
   taskStore: TaskStateStore,
   task: Task,
-): Promise<Task> {
-  const marked = markUsageRecordedRecord(task)
-  if (marked === task) return task
-  if (await compareAndSetTask(taskStore, task, marked)) return marked
-  return await taskStore.get(task.id) ?? marked
+  record: FinalizationRecord,
+  mayFinalize: (current: Task) => boolean,
+): Promise<{ kind: 'begun'; task: Task } | { kind: 'lost'; task: Task | undefined }> {
+  let current: Task | undefined = task
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    if (!current || isTaskFinalizing(current) || !mayFinalize(current)) return { kind: 'lost', task: current }
+    const finalizing = withFinalizationRecord(current, record)
+    if (await compareAndSetTask(taskStore, current, finalizing)) return { kind: 'begun', task: finalizing }
+    current = await taskStore.get(task.id)
+  }
+  throw new Error(`A2A task '${task.id}' changed too many times before settlement`)
 }
 
-export async function retainFinalizationForRecovery(
+export async function markUsageRecorded(taskStore: TaskStateStore, task: Task): Promise<Task> {
+  const record = readFinalizationRecord(task)
+  if (!record || record.usageRecorded) return task
+  return persistTaskIfCurrent(taskStore, task, withFinalizationRecord(task, { ...record, usageRecorded: true }))
+}
+
+export function retainFinalization(
   taskStore: TaskStateStore,
   taskId: string,
   leaseId: string,
-  error: Error,
+  error: unknown,
 ): Promise<Task | undefined> {
-  const current = await taskStore.get(taskId)
-  if (!current) return undefined
-  const record = readFinalizationRecord(current)
-  if (!record || record.lease.id !== leaseId) return undefined
-  const retry: FinalizationRecord = {
-    ...record,
-    lease: { id: cryptoRandomId(), expiresAt: Date.now() + FINALIZATION_LEASE_MS },
-    recoveryAttempts: (record.recoveryAttempts ?? 0) + 1,
-    recoveryError: error.message,
-  }
-  const next = withFinalizationRecord(current, retry)
-  if (await compareAndSetTask(taskStore, current, next)) return next
-  return await taskStore.get(taskId)
+  return retainForRecovery(taskStore, taskId, leaseId, FINALIZING_METADATA_KEY, readFinalizationRecord, error)
+}
+
+/** Settle a task that carries its finalization record, then store the state that record names. */
+export async function settleFinalizingTask(
+  authz: AuthorizedRequest,
+  task: Task,
+  record: FinalizationRecord,
+  ctx: A2AContext,
+  options: SettleAndRecordOptions = {},
+): Promise<Task> {
+  let current = task
+  const markRecorded = async () => { current = await markUsageRecorded(ctx.taskStore, current) }
+  await settleAndRecord(authz.agent, authz, record.receipt, ctx.config, ctx.state.obs, {
+    ...options,
+    onUsageRecorded: markRecorded,
+  })
+  await markRecorded()
+  return storeFinalizationResult(current, record, ctx)
+}
+
+async function storeFinalizationResult(task: Task, record: FinalizationRecord, ctx: A2AContext): Promise<Task> {
+  const result = finalizationResultTask(task, record)
+  if (await compareAndSetTask(ctx.taskStore, task, result)) return result
+  return await ctx.taskStore.get(task.id) ?? result
 }
 
 export async function completeCanceledTask(
@@ -194,219 +179,131 @@ export async function completeCanceledTask(
   responseText: string,
   usage: SandboxUsageReceipt | undefined,
   workObserved: boolean,
-  deps: TaskFinalizationDependencies,
+  ctx: A2AContext,
 ): Promise<Task> {
-  if (usage) {
-    const current = await deps.taskStore.get(task.id) ?? task
-    const finalization = buildFinalizationRecord(
-      authz,
-      usage,
-      responseText
-        ? responseTextToArtifact(responseText, `${task.id}-artifact-0`)
-        : current.artifacts?.[0] ?? null,
-      false,
-      undefined,
-      'canceled',
+  const artifact = responseText ? responseTextToArtifact(responseText, `${task.id}-artifact-0`) : null
+  if (!usage) {
+    await releaseTaskPayment(authz, task, ctx, 'a2a task canceled', workObserved)
+    const current = await ctx.taskStore.get(task.id)
+    const canceled = current?.status.state === 'canceled' ? current : withStatus(current ?? task, 'canceled')
+    return persistTaskIfCurrent(
+      ctx.taskStore,
+      current ?? task,
+      artifact ? { ...canceled, artifacts: [artifact] } : canceled,
     )
-    let finalizingTask: Task | undefined
-    let candidate = current
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      if (isTaskFinalizing(candidate)) return candidate
-      if (isTerminal(candidate.status.state) && candidate.status.state !== 'canceled') return candidate
-      const next = withFinalizationRecord(candidate, finalization)
-      if (await compareAndSetTask(deps.taskStore, candidate, next)) {
-        finalizingTask = next
-        break
-      }
-      const latest = await deps.taskStore.get(task.id)
-      if (!latest) break
-      if (isTerminal(latest.status.state) && latest.status.state !== 'canceled') return latest
-      candidate = latest
-    }
-    if (!finalizingTask) {
-      throw new Error(`A2A task '${task.id}' changed before cancellation settlement`)
-    }
-
-    let usageRecordedTask = finalizingTask
-    try {
-      await deps.settle(authz, usage, {
-        onUsageRecorded: async () => {
-          usageRecordedTask = await markUsageRecorded(deps.taskStore, usageRecordedTask)
-        },
-      })
-      usageRecordedTask = await markUsageRecorded(deps.taskStore, usageRecordedTask)
-    } catch (settlementError) {
-      await deps.releasePaymentAfterFailure(
-        authz,
-        settlementError instanceof Error ? settlementError.message : String(settlementError),
-        true,
-      )
-      const retained = await retainFinalizationForRecovery(
-        deps.taskStore,
-        task.id,
-        finalization.lease.id,
-        asError(settlementError),
-      )
-      const recoveryTask = retained ?? finalizingTask
-      console.error(
-        `[a2a] canceled task settlement retained for ${authz.requestId}:`,
-        settlementError instanceof Error ? settlementError.message : String(settlementError),
-      )
-      await deps.deliverPush(recoveryTask)
-      return recoveryTask
-    }
-
-    const canceled = withStatus(
-      clearPaymentRecoveryMarker(clearFinalizationMarker(usageRecordedTask)),
-      'canceled',
-      undefined,
-      responseText
-        ? [responseTextToArtifact(responseText, `${task.id}-artifact-0`)]
-        : finalizingTask.artifacts,
-    )
-    if (!await compareAndSetTask(deps.taskStore, usageRecordedTask, canceled)) {
-      return await deps.taskStore.get(task.id) ?? canceled
-    }
-    await deps.deliverPush(canceled)
-    return canceled
   }
-  await deps.releaseTaskPayment(authz, task, 'a2a task canceled', workObserved)
-  const currentTask = await deps.taskStore.get(task.id)
-  const canceledBase = currentTask?.status.state === 'canceled'
-    ? currentTask
-    : withStatus(currentTask ?? task, 'canceled')
-  const canceled: Task = responseText
-    ? {
-        ...canceledBase,
-        artifacts: [responseTextToArtifact(responseText, `${task.id}-artifact-0`)],
-      }
-    : canceledBase
-  const persisted = await persistTaskIfCurrent(deps.taskStore, currentTask ?? task, canceled)
-  await deps.deliverPush(persisted)
-  return persisted
+
+  const record = buildFinalizationRecord(authz, usage, artifact, false, undefined, 'canceled')
+  const begun = await beginFinalization(
+    ctx.taskStore,
+    await ctx.taskStore.get(task.id) ?? task,
+    record,
+    (current) => current.status.state === 'canceled' || !isTerminal(current.status.state),
+  )
+  if (begun.kind === 'lost') {
+    if (begun.task) return begun.task
+    throw new Error(`A2A task '${task.id}' disappeared before cancellation settlement`)
+  }
+
+  try {
+    return await settleFinalizingTask(authz, begun.task, record, ctx)
+  } catch (settlementError) {
+    await releasePaymentAfterFailure(authz, ctx.config, errorText(settlementError), true)
+    const retained = await retainFinalization(ctx.taskStore, task.id, record.lease.id, settlementError)
+    console.error(`[a2a] canceled task settlement retained for ${authz.requestId}:`, errorText(settlementError))
+    return retained ?? begun.task
+  }
 }
 
 export async function recoverFinalizationIfNeeded(
   task: Task,
-  deps: TaskFinalizationDependencies,
+  ctx: A2AContext,
   requestedAgentSlug: string,
   options: { force?: boolean } = {},
 ): Promise<Task> {
   if (!isTaskFinalizing(task)) return task
+  const { config, taskStore } = ctx
   const record = readFinalizationRecord(task)
   if (!record) {
-    return expireFinalization(task, deps, null, new Error('A2A finalization record is missing'))
+    return expireFinalization(task, ctx, null, 'A2A finalization record is missing')
   }
   if (!options.force && record.lease.expiresAt > Date.now()) return task
 
-  const renewed: FinalizationRecord = {
-    ...record,
-    lease: { id: cryptoRandomId(), expiresAt: Date.now() + FINALIZATION_LEASE_MS },
-  }
+  const renewed: FinalizationRecord = { ...record, lease: newTaskLease() }
   const leasedTask = withFinalizationRecord(task, renewed)
-  if (!await compareAndSetTask(deps.taskStore, task, leasedTask)) {
-    return await deps.taskStore.get(task.id) ?? task
-  }
+  if (!await compareAndSetTask(taskStore, task, leasedTask)) return await taskStore.get(task.id) ?? task
 
+  const paymentRecovery = config.paymentRecovery && readPaymentRecoveryMarker(leasedTask)
   try {
-    const agentSlug = renewed.agentSlug || requestedAgentSlug
-    const agent = await deps.resolveAgent(agentSlug)
+    const agent = await config.resolveAgent(renewed.agentSlug || requestedAgentSlug)
     if (!agent || !agent.enabled) throw new Error('A2A recovery agent is unavailable')
 
-    const paymentRecovery = readPaymentRecoveryMarker(leasedTask)
-    if (paymentRecovery && deps.paymentRecovery) {
-      const recovery = await deps.recoverDurablePayment(paymentRecovery.id, {
-        force: true,
-        usage: renewed.receipt,
-      })
+    let recovered: Task
+    if (paymentRecovery) {
+      const recovery = await recoverPayment(paymentRecovery.id, config, { force: true, usage: renewed.receipt })
       if (recovery?.state !== 'reconciled') {
         throw new Error('durable payment finalization is still pending')
       }
-      const usageRecordedTask = await markUsageRecorded(deps.taskStore, leasedTask)
-      const recoveredTask = finalizationResultTask(usageRecordedTask, renewed)
-      if (!await compareAndSetTask(deps.taskStore, usageRecordedTask, recoveredTask)) {
-        return await deps.taskStore.get(task.id) ?? recoveredTask
-      }
-      await deps.deliverPush(recoveredTask)
-      return recoveredTask
+      recovered = await storeFinalizationResult(await markUsageRecorded(taskStore, leasedTask), renewed, ctx)
+    } else {
+      const paymentOperation = await currentPaymentOperation(renewed, ctx)
+      const markerId = readPaymentRecoveryMarker(leasedTask)?.id
+      recovered = await settleFinalizingTask({
+        tokenAccounting: renewed.tokenAccounting ?? 'additive',
+        agent,
+        consumerId: renewed.consumerId,
+        paymentMethod: renewed.paymentMethod,
+        keyInfo: null,
+        userMessage: '[recovered A2A task]',
+        rateLimitRemaining: undefined,
+        requestId: renewed.requestId,
+        startMs: renewed.startMs,
+        maxOutputTokens: renewed.maxOutputTokens,
+        executionBudget: renewed.executionBudget,
+        requiredPaymentAmount: 0n,
+        paymentPayload: null,
+        ...(markerId ? { paymentRecoveryId: markerId } : {}),
+        ...(paymentOperation ? { paymentOperation, paymentOperationAcquired: true } : {}),
+      }, leasedTask, renewed, ctx, {
+        usageAlreadyRecorded: renewed.usageRecorded === true,
+        paymentAlreadySettled: paymentOperation?.state === 'settled',
+      })
     }
-
-    let paymentOperation: PaymentOperation | undefined
-    if (renewed.operationId || renewed.paymentOperation) {
-      if (!renewed.operationId || !renewed.paymentOperation) {
-        throw new Error('A2A payment operation recovery record is incomplete')
-      }
-      if (renewed.operationId !== renewed.paymentOperation.operationId) {
-        throw new Error('A2A payment operation recovery id does not match')
-      }
-      if (!deps.paymentOperations) {
-        throw new Error('A2A payment operation recovery is not configured')
-      }
-      paymentOperation = deserializePaymentOperation(renewed.paymentOperation)
-    }
-
-    let paymentAlreadySettled = false
-    if (paymentOperation && deps.paymentOperations) {
-      const currentOperation = await deps.paymentOperations.getPaymentOperation(paymentOperation.operationId)
-      if (currentOperation.state === 'not-found') {
-        throw new Error('A2A payment operation disappeared during finalization recovery')
-      }
-      if (currentOperation.operationId !== paymentOperation.operationId) {
-        throw new Error('A2A payment operation recovery returned a different operation')
-      }
-      paymentOperation = currentOperation
-      paymentAlreadySettled = currentOperation.state === 'settled'
-    }
-
-    const authz: AuthorizedRequest = {
-      tokenAccounting: renewed.tokenAccounting ?? 'additive',
-      agent,
-      consumerId: renewed.consumerId,
-      paymentMethod: renewed.paymentMethod,
-      keyInfo: null,
-      userMessage: '[recovered A2A task]',
-      rateLimitRemaining: undefined,
-      requestId: renewed.requestId,
-      startMs: renewed.startMs,
-      maxOutputTokens: renewed.maxOutputTokens,
-      executionBudget: renewed.executionBudget,
-      requiredPaymentAmount: 0n,
-      paymentPayload: null,
-      ...(paymentRecovery ? { paymentRecoveryId: paymentRecovery.id } : {}),
-      ...(paymentOperation ? { paymentOperation, paymentOperationAcquired: true } : {}),
-    }
-    let usageRecordedTask = leasedTask
-    await deps.settle(authz, renewed.receipt, {
-      usageAlreadyRecorded: renewed.usageRecorded === true,
-      paymentAlreadySettled,
-      onUsageRecorded: async () => {
-        usageRecordedTask = await markUsageRecorded(deps.taskStore, usageRecordedTask)
-      },
-    })
-    usageRecordedTask = await markUsageRecorded(deps.taskStore, usageRecordedTask)
-    const recovered = finalizationResultTask(usageRecordedTask, renewed)
-    if (!await compareAndSetTask(deps.taskStore, usageRecordedTask, recovered)) {
-      return await deps.taskStore.get(task.id) ?? recovered
-    }
-    await deps.deliverPush(recovered)
+    await ctx.deliverPush(recovered)
     return recovered
   } catch (error) {
-    const recoveryError = asError(error)
-    console.error(`[a2a] finalization recovery failed for ${task.id}:`, recoveryError.message)
-    if (
-      (readPaymentRecoveryMarker(leasedTask) && deps.paymentRecovery) ||
-      (renewed.operationId && renewed.paymentOperation)
-    ) {
-      const retained = await retainFinalizationForRecovery(
-        deps.taskStore,
-        task.id,
-        renewed.lease.id,
-        recoveryError,
-      )
+    console.error(`[a2a] finalization recovery failed for ${task.id}:`, errorText(error))
+    if (paymentRecovery || (renewed.operationId && renewed.paymentOperation)) {
+      const retained = await retainFinalization(taskStore, task.id, renewed.lease.id, error)
       if (retained) return retained
     }
-    return expireFinalization(leasedTask, deps, renewed, recoveryError)
+    return expireFinalization(leasedTask, ctx, renewed, errorText(error))
   }
+}
+
+/** The durable state of the payment this record settles, or nothing when no operation pays for it. */
+async function currentPaymentOperation(
+  record: FinalizationRecord,
+  ctx: A2AContext,
+): Promise<PaymentOperation | undefined> {
+  if (!record.operationId && !record.paymentOperation) return undefined
+  if (!record.operationId || !record.paymentOperation) {
+    throw new Error('A2A payment operation recovery record is incomplete')
+  }
+  if (record.operationId !== record.paymentOperation.operationId) {
+    throw new Error('A2A payment operation recovery id does not match')
+  }
+  const operations = ctx.config.x402.paymentOperations
+  if (!operations) throw new Error('A2A payment operation recovery is not configured')
+  const { operationId } = deserializePaymentOperation(record.paymentOperation)
+  const current = await operations.getPaymentOperation(operationId)
+  if (current.state === 'not-found') {
+    throw new Error('A2A payment operation disappeared during finalization recovery')
+  }
+  if (current.operationId !== operationId) {
+    throw new Error('A2A payment operation recovery returned a different operation')
+  }
+  return current
 }
 
 function finalizationResultTask(task: Task, record: FinalizationRecord): Task {
@@ -432,26 +329,14 @@ function finalizationResultTask(task: Task, record: FinalizationRecord): Task {
   return withStatus(cleanTask, 'completed', undefined, record.artifact ? [record.artifact] : cleanTask.artifacts)
 }
 
-async function expireFinalization(
+function expireFinalization(
   task: Task,
-  deps: TaskFinalizationDependencies,
+  ctx: A2AContext,
   record: FinalizationRecord | null,
-  error: Error,
+  reason: string,
 ): Promise<Task> {
-  const cleanTask = clearFinalizationMarker(task)
-  const failed: Task = {
-    ...withStatus(cleanTask, 'failed'),
-    metadata: {
-      ...(cleanTask.metadata ?? {}),
-      gatewayFinalizationRecovery: {
-        operationId: record?.operationId ?? null,
-        error: error.message,
-      },
-    },
-  }
-  if (await compareAndSetTask(deps.taskStore, task, failed)) {
-    await deps.deliverPush(failed)
-    return failed
-  }
-  return await deps.taskStore.get(task.id) ?? failed
+  return failTask(ctx, task, clearFinalizationMarker(task), 'gatewayFinalizationRecovery', {
+    operationId: record?.operationId ?? null,
+    error: reason,
+  })
 }
