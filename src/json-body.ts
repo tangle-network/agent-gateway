@@ -11,7 +11,12 @@ export async function readJsonBody(request: HonoRequest, limit: number): Promise
   const claimed = Number.parseInt(request.header('Content-Length') ?? '0', 10)
   if (claimed > limit) throw new BodyTooLargeError(claimed)
   // A middleware in front of the gateway may have read the body. Hono kept it.
-  if (request.raw.bodyUsed) return request.json()
+  if (request.raw.bodyUsed) {
+    const read = await request.text()
+    const size = new TextEncoder().encode(read).byteLength
+    if (size > limit) throw new BodyTooLargeError(size)
+    return JSON.parse(read)
+  }
 
   const decoder = new TextDecoder()
   let text = ''

@@ -1433,6 +1433,19 @@ describe('POST /:slug/chat/completions — request validation', () => {
     expect(sizes[0]).toBeGreaterThan(65_536)
   })
 
+  it.each(['json', 'text', 'arrayBuffer'] as const)('refuses a body over the limit that an earlier middleware has read as %s', async (read) => {
+    const { app } = buildHarness()
+    const host = new Hono()
+    host.use('*', async (c, next) => { await c.req[read](); await next() })
+    host.route('/', app)
+    const res = await host.request('/v1/agents/test-agent/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Payment-Signature': buildSpendAuth() },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], padding: 'я'.repeat(40_000) }),
+    })
+    expect(res.status).toBe(413)
+  })
+
   it('answers a request whose body an earlier middleware has read, with one id for the whole stream', async () => {
     const { app } = buildHarness()
     const host = new Hono()
