@@ -27,5 +27,8 @@ export async function readJsonBody(request: HonoRequest, limit: number): Promise
     }
     text += decoder.decode(value, { stream: true })
   }
-  return JSON.parse(text + decoder.decode())
+  text += decoder.decode()
+  // Hono answers every later read of this body from its cache, and holds a promise there.
+  Object.assign(request.bodyCache, { text: Promise.resolve(text) })
+  return JSON.parse(text)
 }

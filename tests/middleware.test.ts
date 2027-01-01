@@ -1450,6 +1450,22 @@ describe('POST /:slug/chat/completions — request validation', () => {
     expect(new Set(chunks.map((chunk) => chunk.id)).size).toBe(1)
   })
 
+  it('keeps a paid answer when the host reads the body after the gateway', async () => {
+    const { app } = buildHarness()
+    const body = '{ "messages": [{ "role": "user", "content": "hi" }] }'
+    const seen: unknown[] = []
+    const host = new Hono()
+    host.use('*', async (c, next) => { await next(); seen.push(await c.req.text(), await c.req.json()) })
+    host.route('/', app)
+    const res = await host.request('/v1/agents/test-agent/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Payment-Signature': buildSpendAuth() },
+      body,
+    })
+    expect(res.status).toBe(200)
+    expect(seen).toEqual([body, JSON.parse(body)])
+  })
+
   it('returns 400 on invalid JSON', async () => {
     const { app } = buildHarness()
     const res = await app.request('/v1/agents/test-agent/chat/completions', {
